@@ -1,0 +1,4 @@
+# Example SBC-style board: z80-bare + ROM/RAM split.
+# No arch/z80 backend fork — only target + layout.
+target z80-bare
+script z80-romram.mem

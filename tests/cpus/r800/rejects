@@ -1,0 +1,11 @@
+# instructions this processor does not have, or forms not kept as
+# guaranteed (MULUB A,H/L/A, MULUW HL,DE/HL)
+mulub a,h
+mulub a,a
+muluw hl,de
+muluw hl,hl
+mult a,b
+sll a
+mlt bc
+rlc (ix+1),b
+tst b

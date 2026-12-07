@@ -1,0 +1,3 @@
+# CP/M TPA image (.COM at 0x100) — hosted target, not bare.
+target z80-cpm
+script z80-cpm.mem

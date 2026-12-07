@@ -1,0 +1,11 @@
+# A ROM that holds everything: code, .rodata and the load image of
+# .data (LOAD ROM), with .data/.bss at run time in RAM. The program's
+# startup code copies __data_load_start -> __data_start..__data_end
+# and clears __bss_start..__bss_end (tests/bare/romload_crt0.S).
+MEMORY
+{
+	ROM  0x0000  32K
+	RAM  0x8000  32K
+}
+LOAD ROM
+STACK TOP

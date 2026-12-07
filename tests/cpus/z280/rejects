@@ -1,0 +1,7 @@
+# instructions this processor does not have
+mulub a,b
+sll a
+rlc (ix+1),b
+mlt bc
+divu hl,(hl)
+mulub a,b

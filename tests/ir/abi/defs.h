@@ -1,0 +1,16 @@
+struct I2 { int a, b; };
+struct F2 { float x, y; };
+struct D1 { double d; };
+struct LD { long l; double d; };
+struct DL { double d; long l; };
+struct D2 { double a, b; };
+struct L2 { long a, b; };
+struct L3 { long a, b, c; };
+struct I2 i2(struct I2 a, struct I2 b);
+struct F2 f2(struct F2 x, double k);
+struct D1 d1(struct D1 x);
+struct LD ld(struct LD x, struct DL y);
+struct D2 d2(struct D2 x, struct D2 y, struct D2 z, struct D2 w, struct D2 v);
+struct L2 l2(struct L2 x, long a, long b, long c, long d, struct L2 y);
+struct L3 l3(struct L3 x, int a, int b, int c, int d, int e, struct L3 y);
+long many(long a, long b, long c, long d, long e, long f, long g, double h, struct LD x, long i);

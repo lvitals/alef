@@ -1,0 +1,3 @@
+# Flat 64K RAM at 0 (same as --target=z80-bare --org=0).
+target z80-bare
+script z80-flat.mem

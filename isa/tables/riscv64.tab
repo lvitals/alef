@@ -1,0 +1,165 @@
+; riscv64.tab - RV64I base integer ISA, "fields"-style (fixed 32-bit
+; word, bit-field) encoding - see the table-format contract. A small, real
+; subset (enough for a function prologue/epilogue, arithmetic, loads/
+; stores, and an ecall) proving the SAME .tab pipeline that produces
+; x86_64.tab's byte-stream tables also produces a genuinely different
+; encoding shape for a second architecture - no alef-as C code changes
+; needed to add this file, only tools/tab2c/Makefile picking it up
+; (see the shared pipeline design).
+
+.ARCH        riscv64
+.ENDIAN      little
+.WORDSIZE    8
+.INSNALIGN   4
+.STACKALIGN  16
+.REDZONE     0
+.ELFMACHINE  243
+.ENCSTYLE    fields
+
+; ---- registers ----
+; RISC-V has one flat 32-entry GPR file, x0 hardwired to zero. ABI
+; names (a0-a7, s0-s11, t0-t6, ra, sp, gp, tp) are declared as their
+; own .REG entries below rather than as aliases - tab2c has no alias
+; concept (see the table-format contract); a real alef-as accepts either the
+; xN form or the ABI name by declaring both to the same `enc` number.
+
+.REG zero RVGPR 0  8
+.REG ra   RVGPR 1  8 caller
+.REG sp   RVGPR 2  8 callee sp
+.REG gp   RVGPR 3  8
+.REG tp   RVGPR 4  8
+.REG t0   RVGPR 5  8 caller
+.REG t1   RVGPR 6  8 caller
+.REG t2   RVGPR 7  8 caller
+.REG s0   RVGPR 8  8 callee fp
+.REG s1   RVGPR 9  8 callee
+.REG a0   RVGPR 10 8 caller
+.REG a1   RVGPR 11 8 caller
+.REG a2   RVGPR 12 8 caller
+.REG a3   RVGPR 13 8 caller
+.REG a4   RVGPR 14 8 caller
+.REG a5   RVGPR 15 8 caller
+.REG a6   RVGPR 16 8 caller
+.REG a7   RVGPR 17 8 caller
+.REG s2   RVGPR 18 8 callee
+.REG s3   RVGPR 19 8 callee
+.REG s4   RVGPR 20 8 callee
+.REG s5   RVGPR 21 8 callee
+.REG s6   RVGPR 22 8 callee
+.REG s7   RVGPR 23 8 callee
+.REG s8   RVGPR 24 8 callee
+.REG s9   RVGPR 25 8 callee
+.REG s10  RVGPR 26 8 callee
+.REG s11  RVGPR 27 8 callee
+.REG t3   RVGPR 28 8 caller
+.REG t4   RVGPR 29 8 caller
+.REG t5   RVGPR 30 8 caller
+.REG t6   RVGPR 31 8 caller
+
+; ---- ABI ----
+
+.ABI CALL_INT      a0 a1 a2 a3 a4 a5 a6 a7
+.ABI RET_INT        a0 a1
+.ABI SYSCALL         a7 a0 a1 a2 a3 a4 a5
+.ABI CALLEE_SAVED     s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11
+
+; ---- relocations ----
+; R_RISCV_HI20 / R_RISCV_LO12_I map to this project's RelRiscvHi20 /
+; RelRiscvLo12I (objfmt/reloc.h) - absolute address split across a U-type
+; lui/auipc and a matching I-type addi/load. R_RISCV_JAL / R_RISCV_BRANCH
+; map to RelRiscvJal / RelRiscvBranch (PC-relative to insn start).
+
+.RELOC R_RISCV_CALL_PLT size=8 pcrel=1
+.RELOC R_RISCV_BRANCH   size=4 pcrel=1
+.RELOC R_RISCV_JAL      size=4 pcrel=1
+.RELOC R_RISCV_HI20     size=4 pcrel=0
+.RELOC R_RISCV_LO12_I   size=4 pcrel=0
+
+.CLASS base=0x1
+
+; ---- base instruction formats (RV spec, fixed, MSB-first) ----
+
+.FORMAT R bits=32 layout=funct7:7 rs2:5 rs1:5 funct3:3 rd:5 opcode:7
+.FORMAT I bits=32 layout=imm:12 rs1:5 funct3:3 rd:5 opcode:7
+.FORMAT S bits=32 layout=imm_hi:7 rs2:5 rs1:5 funct3:3 imm_lo:5 opcode:7
+.FORMAT B bits=32 layout=imm_hi:7 rs2:5 rs1:5 funct3:3 imm_lo:5 opcode:7
+.FORMAT U bits=32 layout=imm:20 rd:5 opcode:7
+.FORMAT J bits=32 layout=imm:20 rd:5 opcode:7
+
+; ---- instructions ----
+
+.INSTR addi rd,rs1,imm12 FORMAT=I opcode=0010011 funct3=000 rd=%1 rs1=%2 imm=%3
+.INSTR add  rd,rs1,rs2   FORMAT=R opcode=0110011 funct3=000 funct7=0000000 rd=%1 rs1=%2 rs2=%3
+.INSTR sub  rd,rs1,rs2   FORMAT=R opcode=0110011 funct3=000 funct7=0100000 rd=%1 rs1=%2 rs2=%3
+.INSTR and  rd,rs1,rs2   FORMAT=R opcode=0110011 funct3=111 funct7=0000000 rd=%1 rs1=%2 rs2=%3
+.INSTR or   rd,rs1,rs2   FORMAT=R opcode=0110011 funct3=110 funct7=0000000 rd=%1 rs1=%2 rs2=%3
+.INSTR xor  rd,rs1,rs2   FORMAT=R opcode=0110011 funct3=100 funct7=0000000 rd=%1 rs1=%2 rs2=%3
+.INSTR mul  rd,rs1,rs2   FORMAT=R opcode=0110011 funct3=000 funct7=0000001 rd=%1 rs1=%2 rs2=%3
+.INSTR div  rd,rs1,rs2   FORMAT=R opcode=0110011 funct3=100 funct7=0000001 rd=%1 rs1=%2 rs2=%3
+; divu/rem/remu: RV64I's M-extension has all four in this same R-type
+; family (funct7=0000001, same as mul/div above) - divu (funct3=101)
+; and remu (funct3=111) are genuinely different opcodes from div/rem,
+; not a signedness FLAG on the same one, real evidence: tests/native/
+; unsigned_div.l's own `unsigned long` divide - `div` alone reads an
+; all-ones bit pattern (~0UL) as -1 and divides SIGNED, giving the
+; wrong (tiny/negative) quotient; rem (funct3=110) is the real RV64I
+; modulo opcode, `%` in source (tests/native/divmod.l).
+.INSTR divu rd,rs1,rs2   FORMAT=R opcode=0110011 funct3=101 funct7=0000001 rd=%1 rs1=%2 rs2=%3
+.INSTR rem  rd,rs1,rs2   FORMAT=R opcode=0110011 funct3=110 funct7=0000001 rd=%1 rs1=%2 rs2=%3
+.INSTR remu rd,rs1,rs2   FORMAT=R opcode=0110011 funct3=111 funct7=0000001 rd=%1 rs1=%2 rs2=%3
+; sll/srl/sra: register-register shift. slli/srli/srai: immediate
+; forms (I-type, shift amount in imm[5:0] for RV64) - needed once a
+; backend materializes a wide constant with `slli` rather than loading
+; the shift count into a second register.
+.INSTR sll  rd,rs1,rs2   FORMAT=R opcode=0110011 funct3=001 funct7=0000000 rd=%1 rs1=%2 rs2=%3
+.INSTR srl  rd,rs1,rs2   FORMAT=R opcode=0110011 funct3=101 funct7=0000000 rd=%1 rs1=%2 rs2=%3
+.INSTR sra  rd,rs1,rs2   FORMAT=R opcode=0110011 funct3=101 funct7=0100000 rd=%1 rs1=%2 rs2=%3
+.INSTR slli rd,rs1,imm12 FORMAT=I opcode=0010011 funct3=001 rd=%1 rs1=%2 imm=%3
+.INSTR srli rd,rs1,imm12 FORMAT=I opcode=0010011 funct3=101 rd=%1 rs1=%2 imm=%3
+.INSTR srai rd,rs1,imm12 FORMAT=I opcode=0010011 funct3=101 rd=%1 rs1=%2 imm=%3
+
+; Logic immediates - wide-constant materialization and masking.
+.INSTR andi rd,rs1,imm12 FORMAT=I opcode=0010011 funct3=111 rd=%1 rs1=%2 imm=%3
+.INSTR ori  rd,rs1,imm12 FORMAT=I opcode=0010011 funct3=110 rd=%1 rs1=%2 imm=%3
+.INSTR xori rd,rs1,imm12 FORMAT=I opcode=0010011 funct3=100 rd=%1 rs1=%2 imm=%3
+
+; Subword / word loads and stores (RV64I). Locals still live in 8-byte
+; frame slots (ld/sd), but globals and typed *p need the real width.
+.INSTR lb  rd,rs1,imm12 FORMAT=I opcode=0000011 funct3=000 rd=%1 rs1=%2 imm=%3
+.INSTR lh  rd,rs1,imm12 FORMAT=I opcode=0000011 funct3=001 rd=%1 rs1=%2 imm=%3
+.INSTR lw  rd,rs1,imm12 FORMAT=I opcode=0000011 funct3=010 rd=%1 rs1=%2 imm=%3
+.INSTR ld  rd,rs1,imm12 FORMAT=I opcode=0000011 funct3=011 rd=%1 rs1=%2 imm=%3
+.INSTR lbu rd,rs1,imm12 FORMAT=I opcode=0000011 funct3=100 rd=%1 rs1=%2 imm=%3
+.INSTR lhu rd,rs1,imm12 FORMAT=I opcode=0000011 funct3=101 rd=%1 rs1=%2 imm=%3
+.INSTR lwu rd,rs1,imm12 FORMAT=I opcode=0000011 funct3=110 rd=%1 rs1=%2 imm=%3
+.INSTR sb  rs1,rs2,imm12 FORMAT=S opcode=0100011 funct3=000 rs1=%1 rs2=%2 imm_hi=%3 imm_lo=%3
+.INSTR sh  rs1,rs2,imm12 FORMAT=S opcode=0100011 funct3=001 rs1=%1 rs2=%2 imm_hi=%3 imm_lo=%3
+.INSTR sw  rs1,rs2,imm12 FORMAT=S opcode=0100011 funct3=010 rs1=%1 rs2=%2 imm_hi=%3 imm_lo=%3
+.INSTR sd  rs1,rs2,imm12 FORMAT=S opcode=0100011 funct3=011 rs1=%1 rs2=%2 imm_hi=%3 imm_lo=%3
+
+.INSTR jal  rd,rel21    FORMAT=J opcode=1101111 rd=%1 imm=%2
+.INSTR jalr rd,rs1,imm12 FORMAT=I opcode=1100111 funct3=000 rd=%1 rs1=%2 imm=%3
+
+.INSTR beq rs1,rs2,rel13 FORMAT=B opcode=1100011 funct3=000 rs1=%1 rs2=%2 imm_hi=%3 imm_lo=%3
+.INSTR bne rs1,rs2,rel13 FORMAT=B opcode=1100011 funct3=001 rs1=%1 rs2=%2 imm_hi=%3 imm_lo=%3
+.INSTR blt rs1,rs2,rel13 FORMAT=B opcode=1100011 funct3=100 rs1=%1 rs2=%2 imm_hi=%3 imm_lo=%3
+.INSTR bge rs1,rs2,rel13 FORMAT=B opcode=1100011 funct3=101 rs1=%1 rs2=%2 imm_hi=%3 imm_lo=%3
+; bltu/bgeu: RV64I's own UNSIGNED branches (funct3=110/111 - same B
+; format, same opcode, only funct3 differs from blt/bge's signed
+; 100/101) - real evidence: tests/native/unsigned_cmp.l's own `uint`
+; comparison (`a >= b` after type.c's own OGEQ->OHIS rewrite for
+; unsigned operands) has no correct lowering without these; blt/bge
+; alone would compare the bit pattern as SIGNED, silently wrong for
+; exactly the large-unsigned-value case that test exists to catch.
+; bgtu/bleu are not real RV64I opcodes (same as bgt/ble's own
+; absence above) - alef-cc/arch/riscv64/native.c's own jumpfalse()
+; synthesizes them the same way it already does for the signed case,
+; by swapping rs1/rs2 on bltu/bgeu.
+.INSTR bltu rs1,rs2,rel13 FORMAT=B opcode=1100011 funct3=110 rs1=%1 rs2=%2 imm_hi=%3 imm_lo=%3
+.INSTR bgeu rs1,rs2,rel13 FORMAT=B opcode=1100011 funct3=111 rs1=%1 rs2=%2 imm_hi=%3 imm_lo=%3
+
+.INSTR lui   rd,imm20 FORMAT=U opcode=0110111 rd=%1 imm=%2
+.INSTR auipc rd,imm20 FORMAT=U opcode=0010111 rd=%1 imm=%2
+
+.INSTR ecall "" FORMAT=I opcode=1110011 funct3=000 rd=00000 rs1=00000 imm=000000000000
+.INSTR ebreak "" FORMAT=I opcode=1110011 funct3=000 rd=00000 rs1=00000 imm=000000000001

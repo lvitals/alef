@@ -1,0 +1,9 @@
+# .data/.bss in a region below the code (a program at 0x8000 with its
+# variables at 0x4000): the code region holds the .data image (LOAD)
+MEMORY
+{
+	ROM  0x8000  16K
+	RAM  0x4000  16K
+}
+LOAD ROM
+STACK TOP

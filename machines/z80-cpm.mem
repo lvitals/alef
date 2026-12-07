@@ -1,0 +1,5 @@
+# CP/M .COM load address (TPA). Single region starting at 0x100.
+MEMORY
+{
+	TPA 0x0100 0xEF00
+}

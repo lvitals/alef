@@ -1,0 +1,5 @@
+canlock while held: 0
+canlock once free: 1
+balance = 30000
+spun = 3000
+refs = 0

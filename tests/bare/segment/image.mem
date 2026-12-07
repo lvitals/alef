@@ -1,0 +1,12 @@
+# a 512-byte image: the program at 0, a segment at 0x100 (run at 0x9000),
+# the bytes of raw.bin at 0x180
+MEMORY
+{
+	ROM 0x0000 0x100
+	RAM 0x8000 0x100
+}
+LOAD ROM
+FILL 0xFF
+IMAGE 0x200
+SEGMENT 0x100 0x9000 0x80 seg.o
+RAW 0x180 tests/bare/segment/raw.bin

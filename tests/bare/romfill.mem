@@ -1,0 +1,10 @@
+# machines/z80-romload.mem with FILL: the image is the whole 32K ROM,
+# padded with 0xFF past the .data image (a cartridge of fixed size).
+MEMORY
+{
+	ROM  0x0000  32K
+	RAM  0x8000  32K
+}
+LOAD ROM
+FILL 0xFF
+STACK TOP

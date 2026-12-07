@@ -1,0 +1,366 @@
+.TH ALEFC 1
+.SH NAME
+alefc \- Alef and C compiler driver
+.SH SYNOPSIS
+.B alefc
+[
+.I option ...
+]
+.I file ...
+.SH DESCRIPTION
+.I Alefc
+compiles Alef
+.RB ( .l )
+and C
+.RB ( .c )
+sources, assembles
+.RB ( .s )
+files and links objects
+.RB ( .o )
+and archives
+.RB ( .a )
+into a program, a shared library or a raw memory image.
+It is a driver: it runs the compiler
+.IR alef-cc ,
+the assembler
+.I alef-as
+and the linker
+.I alef-ld
+(installed next to it) with the arguments each one needs for the
+selected target.
+Its options follow the conventions of
+.IR cc (1),
+so it can replace
+.I cc
+in an existing build.
+.PP
+By default a source file is translated to C99 and compiled from there.
+With
+.B -6
+the compiler's own native back-end generates machine code directly,
+through the Alef intermediate representation; this is the route used
+for every target other than the host.
+.PP
+A
+.I target
+is a product: an architecture (instruction set), an ABI and a platform
+(Linux, CP/M or bare metal).
+.B --print-targets
+lists the targets of this installation, for example
+.BR amd64-linux ,
+.BR riscv64-linux ,
+.BR riscv64-bare ,
+.BR z80-cpm ,
+.B z80-bare
+and the other members of the Z80 family
+.RB ( 8080 ,
+.BR z180 ,
+.BR ez80 ,
+.BR r800 ,
+.BR z280 ).
+Without
+.B --target
+the host is the target.
+.SS Information
+.TP
+.B --help
+List the options.
+.TP
+.B --version
+Print the version of the toolchain.
+.TP
+.B -dumpmachine
+Print the target triple.
+.TP
+.B --print-targets
+List the available targets.
+.TP
+.BI --print-target-info " name
+Describe target
+.IR name :
+architecture, ABI, data model, capabilities and processors.
+.TP
+.B --print-prefix
+Print the directory the toolchain is installed in.
+.SS Stages
+.TP
+.B -E
+Preprocess only.
+.TP
+.B -fsyntax-only
+Check the syntax and types; write nothing.
+.TP
+.B -S
+Stop after compiling; write the target's assembly language.
+.TP
+.B -c
+Stop after assembling; write one object per source.
+.TP
+.BI -o " file
+Write the output to
+.IR file .
+A
+.B .c
+suffix with
+.B -S
+writes the generated C99.
+.TP
+.B -6
+Use the native back-end instead of the C99 route.
+.TP
+.BR -g ", " -g0
+Emit (or omit) DWARF debugging information.
+For a raw image,
+.B -g
+also writes
+.IB output .elf
+for a debugger.
+.SS Preprocessor
+.TP
+.BI -I " dir\fR, " -isystem " dir
+Add
+.I dir
+to the include search path.
+.TP
+.BI -D " name\fR[=\fIval\fR], " -U " name
+Define or undefine a macro.
+.TP
+.BI -include " file
+Include
+.I file
+before the source.
+.TP
+.B -nostdinc
+Do not search the standard include directories.
+.TP
+.BR -MD ", " -MMD ", " -MF " \fIfile\fR, " -MT " \fItarget\fR, " -MP
+Write a
+.IR make (1)
+dependency file while compiling, as
+.IR cc (1)
+does.
+.SS Target
+.TP
+.BI --target= product
+Generate code for
+.IR product ,
+named as
+.B --print-targets
+lists it or as a triple such as
+.BR z80-unknown-cpm .
+.TP
+.BI -march= arch
+Generate code for architecture (or processor)
+.IR arch .
+.TP
+.BI -mcpu= cpu
+Generate code for processor
+.I cpu
+of the target's architecture.
+.TP
+.BI -mabi= abi
+Use calling convention
+.I abi
+(bare-metal targets).
+.TP
+.BI --board= name
+Use the target and the memory map of board
+.IR name ;
+see FILES.
+.TP
+.B -ffreestanding
+Assume no operating system and no runtime.
+.TP
+.B -fstaticlibc
+Link with Alef's own C library.
+.TP
+.BR -fPIC ", " -fPIE ", " -fno-pic ", " -fno-pie
+Choose position-independent or position-dependent code.
+.TP
+.BI -fvisibility= vis
+Set the default visibility of symbols.
+.TP
+.BI -fsanitize= checks
+Add run-time checks (for example
+.BR undefined ).
+.TP
+.BR -Os ", " -O2
+On the Z80 family: optimise for size (the default) or for speed.
+.SS Linking
+.TP
+.B -static
+Link statically.
+Targets without dynamic linking (all but amd64 Linux) always link
+statically.
+.TP
+.B -shared
+Build a shared library.
+.TP
+.BR -pie ", " -static-pie ", " -no-pie
+Choose the kind of executable.
+.TP
+.B -rdynamic
+Export every symbol to the dynamic symbol table.
+.TP
+.B -nostdlib
+Link no standard library.
+.TP
+.B -nostartfiles
+Link no startup code;
+.B main
+is an ordinary function.
+.TP
+.B -s
+Strip the symbol table.
+.TP
+.BI -e " symbol
+Use
+.I symbol
+as the entry point.
+.TP
+.BI -L " dir\fR, " -l " lib
+Add a library directory; link library
+.IR lib .
+.TP
+.BI -T " file\fR, " --script= file
+Lay the image out with memory map
+.IR file .
+.TP
+.B --format=bin
+Write a flat binary image.
+.TP
+.BI --org= addr
+Load the image at
+.IR addr .
+.TP
+.BI --limit= addr
+Refuse an image that does not end below
+.IR addr .
+.TP
+.BI -mstack= addr
+Place the initial stack at
+.IR addr .
+.TP
+.BI -Wl, options\fR, " -Xlinker " arg
+Pass options to
+.IR alef-ld .
+.TP
+.BI -Wa, options
+Pass options to
+.IR alef-as .
+.SH ENVIRONMENT
+.TP
+.B ALEFINC
+The directory of the Alef headers
+.RB ( alef.h ).
+.TP
+.B ALEF_SYSINC
+A C header tree to use instead of the target's own.
+.TP
+.B ALEF_ROOT
+The install root
+.RI ( prefix /lib/alef).
+.TP
+.B ALEF_BOARDDIR
+A directory searched first for board files.
+.TP
+.B ALEF_LIBCDIR
+The directory of Alef's own
+.B crt1.o
+and
+.B libc.a
+for
+.B -static
+host links.
+.TP
+.B ALEF_TOOLCHAIN_CONF
+The manifest listing the installed targets.
+.TP
+.BR ALEF_CC ", " ALEF_AS ", " ALEF_LD
+Use another compiler, assembler or linker.
+.TP
+.B ALEFC_FLAGS
+Options appended to every invocation.
+.TP
+.B ALEF_CPM_TPA_TOP
+The top of the CP/M program area (default
+.BR 0xe400 ).
+.SH FILES
+.TP
+.IB prefix /lib/alef/include/alef
+The Alef headers.
+.TP
+.IB prefix /lib/alef/targets/ product /lib
+The runtime libraries of a cross product.
+.TP
+.IB prefix /lib/alef/targets/ product /include
+The C headers of a cross product; C sources for it are compiled
+against them, never against the host's.
+.TP
+.IB prefix /lib/alef/machines
+Board descriptions
+.RB ( *.board )
+and memory maps
+.RB ( *.mem ).
+.TP
+.IB prefix /lib/alef/toolchain.conf
+The manifest of this installation.
+.SH EXAMPLES
+Build and run a program on the host:
+.IP
+.EX
+alefc -6 -o hello hello.l
+\&./hello
+.EE
+.PP
+Build a CP/M program for the Z80 and run it in the emulator built with the
+toolchain (\fBbuild/cpm\fR; it is not installed):
+.IP
+.EX
+alefc --target=z80-cpm -o HELLO.COM hello.l
+build/cpm HELLO.COM          # in the source tree
+.EE
+.PP
+Build a ROM image for a board (a bare program supplies its own
+.BR exit ,
+here in
+.BR exit.s )
+and see the native back-end's assembly:
+.IP
+.EX
+alefc --board=z80-romram -o fw.bin main.l exit.s
+alefc --target=z80-bare -S -o main.s main.l
+.EE
+.PP
+Build a RISC-V Linux program and run it under QEMU:
+.IP
+.EX
+alefc --target=riscv64-linux -o sum sum.c
+qemu-riscv64 ./sum
+.EE
+.SH SOURCE
+.B alefc/main.c
+in the Alef toolchain sources;
+.B docs/en/using-alefc.md
+explains the driver in detail.
+.SH "SEE ALSO"
+.IR alef (1),
+.IR 2l (1),
+.IR cc (1)
+.SH DIAGNOSTICS
+Errors are reported as
+.IB file : line :
+followed by the message.
+.I Alefc
+exits with status 0 on success, 1 when a stage fails and 2 for a usage
+error.
+.SH BUGS
+Dynamic linking is available only for amd64 Linux.
+Alef concurrency
+.RB ( proc ,
+.BR task ,
+channels,
+.BR alt ,
+.BR par )
+needs a concurrency runtime, which the amd64 bare-metal target does not
+have.

@@ -1,0 +1,721 @@
+; x86_64.tab - System V AMD64 ABI, "bytes"-style (variable-length,
+; byte-stream) encoding - see the table-format contract for the token grammar.
+;
+; Register numbering, register set and instruction subset are chosen
+; to mirror alef-cc/6/six.h's existing Rax..R15/Xmm0..7 enums and AMOV../
+; ASYSCALL opcode set exactly (same encoding numbers, same opcode
+; bytes REX/ModRM already hand-verified against real CPU behavior by
+; tests/test_six.c) - this table is a faithful DATA description of
+; work asm6.c already does by hand, not a new/different encoding, so
+; a future migration of native.c onto a table-driven alef-as has
+; something to check itself against. It is intentionally a SUBSET
+; (the everyday integer/control-flow/syscall core), not the whole of
+; six.h's opcode enum - extending it is adding more .INSTR lines, not
+; touching any C code.
+
+.ARCH        x86_64
+.ENDIAN      little
+.WORDSIZE    8
+.INSNALIGN   1
+.STACKALIGN  16
+.REDZONE     128
+.ELFMACHINE  62
+.ENCSTYLE    bytes
+
+; ---- registers ----
+; encoding numbers match six.h's Rax..R15 enum exactly (0-15)
+
+.REG rax GPR 0  8 caller
+.REG rcx GPR 1  8 caller
+.REG rdx GPR 2  8 caller
+.REG rbx GPR 3  8 callee
+.REG rsp GPR 4  8 callee sp
+.REG rbp GPR 5  8 callee fp
+.REG rsi GPR 6  8 caller
+.REG rdi GPR 7  8 caller
+.REG r8  GPR 8  8 caller ext
+.REG r9  GPR 9  8 caller ext
+.REG r10 GPR 10 8 caller ext
+.REG r11 GPR 11 8 caller ext
+.REG r12 GPR 12 8 callee ext
+.REG r13 GPR 13 8 callee ext
+.REG r14 GPR 14 8 callee ext
+.REG r15 GPR 15 8 callee ext
+
+; 32-bit names for the SAME sixteen registers (same `enc`, size=4) -
+; real C `int` arithmetic (32-bit) is pervasive in native.c's own Inst
+; chain (Inst.width==4 throughout, not just 8) - found running the implementation
+; (the table-driven toolchain) against a real .l file: reg64-only
+; forms alone can't assemble most int arithmetic. `enc` matching its
+; reg64 sibling exactly is what makes REX.R/X/B computation (encode.c's
+; own scanrex(), keyed on `enc>=8` alone, never on which name/width
+; picked it) work identically for either width, no separate logic.
+.REG eax  GPR 0  4 caller
+.REG ecx  GPR 1  4 caller
+.REG edx  GPR 2  4 caller
+.REG ebx  GPR 3  4 callee
+.REG esp  GPR 4  4 callee sp
+.REG ebp  GPR 5  4 callee fp
+.REG esi  GPR 6  4 caller
+.REG edi  GPR 7  4 caller
+.REG r8d  GPR 8  4 caller ext
+.REG r9d  GPR 9  4 caller ext
+.REG r10d GPR 10 4 caller ext
+.REG r11d GPR 11 4 caller ext
+.REG r12d GPR 12 4 callee ext
+.REG r13d GPR 13 4 callee ext
+.REG r14d GPR 14 4 callee ext
+.REG r15d GPR 15 4 callee ext
+
+; 16-bit and 8-bit names for the same sixteen registers - the movzx/
+; movsx family's own SOURCE is fixed 8/16-bit by the opcode itself
+; (six.h's own AMOVZXB/.../AMOVSXW note: width there is the
+; DESTINATION's only), never Inst.width, so these need real names of
+; their own, not reuse of gp32name/gp64name. Encoding number (`enc`)
+; is what actually drives REX/ModRM either way (encode.c's own
+; scanrex(), keyed on `enc>=8` alone) - same real x86-64 subtlety
+; alef-cc/amd64/asm6.c's own AMOVZXB case already lives with: without
+; a REX prefix present, encoding 4-7 means AH/CH/DH/BH, not SPL/BPL/
+; SIL/DIL - this table picks the modern SPL/BPL/SIL/DIL spelling for
+; those slots, but which one the CPU actually reads depends on REX
+; presence, identical either way asm6.c or this table encodes it (same
+; REX-presence rule, "ext register 8-15 present, or width==8" -
+; parity with asm6.c's own real output, not a redesign of it).
+.REG ax   GPR 0  2 caller
+.REG cx   GPR 1  2 caller
+.REG dx   GPR 2  2 caller
+.REG bx   GPR 3  2 callee
+.REG sp   GPR 4  2 callee sp
+.REG bp   GPR 5  2 callee fp
+.REG si   GPR 6  2 caller
+.REG di   GPR 7  2 caller
+.REG r8w  GPR 8  2 caller ext
+.REG r9w  GPR 9  2 caller ext
+.REG r10w GPR 10 2 caller ext
+.REG r11w GPR 11 2 caller ext
+.REG r12w GPR 12 2 callee ext
+.REG r13w GPR 13 2 callee ext
+.REG r14w GPR 14 2 callee ext
+.REG r15w GPR 15 2 callee ext
+
+.REG al   GPR 0  1 caller
+.REG cl   GPR 1  1 caller
+.REG dl   GPR 2  1 caller
+.REG bl   GPR 3  1 callee
+.REG spl  GPR 4  1 callee sp
+.REG bpl  GPR 5  1 callee fp
+.REG sil  GPR 6  1 caller
+.REG dil  GPR 7  1 caller
+.REG r8b  GPR 8  1 caller ext
+.REG r9b  GPR 9  1 caller ext
+.REG r10b GPR 10 1 caller ext
+.REG r11b GPR 11 1 caller ext
+.REG r12b GPR 12 1 callee ext
+.REG r13b GPR 13 1 callee ext
+.REG r14b GPR 14 1 callee ext
+.REG r15b GPR 15 1 callee ext
+
+; Legacy high-byte registers exist only when no REX prefix is present.
+.REG ah HIGH8 4 1 caller
+.REG ch HIGH8 5 1 caller
+.REG dh HIGH8 6 1 caller
+.REG bh HIGH8 7 1 callee
+
+.REG xmm0 XMM 0 8 caller
+.REG xmm1 XMM 1 8 caller
+.REG xmm2 XMM 2 8 caller
+.REG xmm3 XMM 3 8 caller
+.REG xmm4 XMM 4 8 caller
+.REG xmm5 XMM 5 8 caller
+.REG xmm6 XMM 6 8 caller
+.REG xmm7 XMM 7 8 caller
+
+.REG st0 X87 0 10 caller
+.REG st1 X87 1 10 caller
+.REG st2 X87 2 10 caller
+.REG st3 X87 3 10 caller
+.REG st4 X87 4 10 caller
+.REG st5 X87 5 10 caller
+.REG st6 X87 6 10 caller
+.REG st7 X87 7 10 caller
+
+; ---- ABI ----
+
+.ABI CALL_INT   rdi rsi rdx rcx r8 r9
+.ABI CALL_FLOAT xmm0 xmm1 xmm2 xmm3 xmm4 xmm5 xmm6 xmm7
+.ABI SYSCALL    rax rdi rsi rdx r10 r8 r9
+.ABI RET_INT    rax rdx
+.ABI RET_FLOAT  xmm0 xmm1
+.ABI CALLEE_SAVED rbx rbp r12 r13 r14 r15
+
+; ---- relocations ----
+
+.RELOC R_X86_64_PC32  size=4 pcrel=1
+.RELOC R_X86_64_32    size=4 pcrel=0
+.RELOC R_X86_64_64    size=8 pcrel=0
+.RELOC R_X86_64_PLT32 size=4 pcrel=1
+
+; ---- instruction classes ----
+
+.CLASS base=0x1
+.CLASS sse2=0x2
+.CLASS x87=0x4
+
+; ---- instructions ----
+; ARGS order is Intel dst,src throughout, matching this table's own
+
+; Legacy high-byte operations. These records deliberately contain no REX.
+.INSTR mov ah,mem 8A /r=1,2 CLASS=base
+.INSTR mov mem,ah 88 /r=2,1 CLASS=base
+.INSTR mov ch,mem 8A /r=1,2 CLASS=base
+.INSTR mov mem,ch 88 /r=2,1 CLASS=base
+.INSTR or  mem,ch 08 /r=2,1 CLASS=base
+.INSTR shl ch,imm8 C0 /4 ib CLASS=base
+; /r=reg,rm convention below (reg operand listed first in the token,
+; not necessarily first in ARGS - see each record).
+
+; mov reg64, reg64  ->  REX.W 89 /r  (MOV r/m64, r64: reg field = src = ARGS[2])
+.INSTR mov reg64,reg64 REX.W 89 /r=2,1 CLASS=base
+; mov reg64, imm32  ->  REX.W C7 /0 id  (sign-extended to 64 bits)
+.INSTR mov reg64,imm32 REX.W C7 /0 id CLASS=base
+; mov reg64, mem  ->  REX.W 8B /r  (MOV r64, r/m64: load form, reg=dst=ARGS[1])
+.INSTR mov reg64,mem REX.W 8B /r=1,2 CLASS=base
+; mov mem, reg64  ->  REX.W 89 /r  (store form, reg=src=ARGS[2])
+.INSTR mov mem,reg64 REX.W 89 /r=2,1 CLASS=base
+; mov reg64, [label] / mov [label], reg64 - a GLOBAL variable's own
+; VALUE, RIP-relative dereference (same /rip=N token ALEAPC uses, just
+; a different opcode - the token is opcode-agnostic ModRM shape only).
+; ARGS role `ripmem` (parse.c's OP_RIPMEM, `[label]` syntax) - NOT
+; `rel32` (a BARE label, OP_LABEL, means "this symbol's address AS A
+; VALUE", the imm64/lea role, never a dereference - see parse.h's own
+; note on why the two are kept syntactically distinct). Store form
+; needs cd=1 explicit: the label is ARGS[1], not the last operand
+; `cd`'s own default picks.
+.INSTR mov reg64,ripmem REX.W 8B /rip=1 cd RELOC=R_X86_64_PC32@2 CLASS=base
+.INSTR mov ripmem,reg64 REX.W 89 /rip=2 cd=1 RELOC=R_X86_64_PC32@1 CLASS=base
+
+; 32-bit siblings of every mov form above - REX? (conditional, only
+; for an ext reg8-15), never REX.W (that's what WOULD make it 64-bit)
+; - same opcode bytes either way, real Intel encoding. Found needed
+; running the implementation (the table-driven toolchain) against a real .l
+; file: Inst.width==4 (plain C/Alef `int`) is pervasive in native.c's
+; own output, not an edge case.
+.INSTR mov reg32,reg32 REX? 89 /r=2,1 CLASS=base
+.INSTR mov reg32,imm32 REX? C7 /0 id CLASS=base
+.INSTR mov mem32,imm32 REX? C7 /0 id CLASS=base
+; mov reg8, imm32 - B0+rb ib, NOT the C7 /0 ModRM form above (that one
+; is only for 16/32/64-bit). native.c's vararg-count convention
+; ("mov al,0" before a variadic call, Inst.width==1) - `ib`, not `id`:
+; a real, different immediate WIDTH too, not just a different opcode.
+; REX8 emits a prefix for extension bits or when encoding 4..7 must
+; name SPL/BPL/SIL/DIL rather than AH/CH/DH/BH; low-byte AL..BL do not
+; need a neutral prefix.
+.INSTR mov reg8,imm32  REX8 B0 +rb ib CLASS=base
+; mov reg8, reg8 / mov reg8, mem / mov mem, reg8 - the rest of the
+; byte-width mov family (88/8A, real Intel encoding - asm6.c's own
+; `opcode--` trick from 89/8B, same family the reg16/reg32/reg64
+; store/load forms above already use).
+.INSTR mov reg8,reg8 REX8 88 /r=2,1 CLASS=base
+.INSTR mov reg8,mem  REX8 8A /r=1,2 CLASS=base
+.INSTR mov mem,reg8  REX8 88 /r=2,1 CLASS=base
+.INSTR mov reg8,ripmem REX8 8A /rip=1 cd RELOC=R_X86_64_PC32@2 CLASS=base
+.INSTR mov ripmem,reg8 REX8 88 /rip=2 cd=1 RELOC=R_X86_64_PC32@1 CLASS=base
+.INSTR mov reg32,mem   REX? 8B /r=1,2 CLASS=base
+.INSTR mov mem,reg32   REX? 89 /r=2,1 CLASS=base
+.INSTR mov reg32,ripmem REX? 8B /rip=1 cd RELOC=R_X86_64_PC32@2 CLASS=base
+
+; 16-bit siblings - real x86-64 `short`/Alef `sint` (Inst.width==2,
+; found running the implementation against real .l programs same as reg8/reg32
+; were). Operand-size override prefix 66, BEFORE REX (order matters -
+; a legacy prefix always precedes REX in the real byte stream) -
+; just another TOK_BYTE literal, same mechanism as the SSE F2/66
+; prefixes above, not a new token kind.
+.INSTR mov reg16,reg16 66 REX? 89 /r=2,1 CLASS=base
+.INSTR mov reg16,imm32 66 REX? C7 /0 iw CLASS=base
+.INSTR mov reg16,mem   66 REX? 8B /r=1,2 CLASS=base
+.INSTR mov mem,reg16   66 REX? 89 /r=2,1 CLASS=base
+.INSTR mov reg16,ripmem 66 REX? 8B /rip=1 cd RELOC=R_X86_64_PC32@2 CLASS=base
+.INSTR mov ripmem,reg16 66 REX? 89 /rip=2 cd=1 RELOC=R_X86_64_PC32@1 CLASS=base
+.INSTR mov ripmem,reg32 REX? 89 /rip=2 cd=1 RELOC=R_X86_64_PC32@1 CLASS=base
+
+.INSTR lea reg64,mem REX.W 8D /r=1,2 CLASS=base
+; lea reg64, [rip+label] - RIP-relative form (six.h's own ALEAPC note:
+; loads a label's runtime ADDRESS as a value, e.g. a function used as
+; a callback). /rip=1 fixes the ModRM rm field at RIP-relative; the cd
+; that follows is the same rel32-to-label machinery jmp/call already
+; use, not a new mechanism.
+.INSTR lea reg64,rel32 REX.W 8D /rip=1 cd RELOC=R_X86_64_PC32@2 CLASS=base
+.INSTR lea reg64,ripmem REX.W 8D /rip=1 cd RELOC=R_X86_64_PC32@2 CLASS=base
+
+; mov reg64, imm64 - the real 64-bit-immediate MOV (opcode B8+rq, not
+; the C7 /0 ModRM form above, which only ever sign-extends a 32-bit
+; immediate). ARGS role "imm64" also accepts a LABEL operand (alef-
+; as/encode.c): loading a symbol's own ADDRESS as an absolute 64-bit
+; value ("movabs"), always emitted as a RelAbs64 relocation - an
+; absolute address is never known until alef-ld places sections, even
+; for a symbol defined in this same file (unlike a same-file cd/rel32,
+; which IS just local arithmetic).
+.INSTR mov reg64,imm64 REX.W B8 +rq iq CLASS=base
+
+.INSTR add reg64,reg64 REX.W 01 /r=2,1 CLASS=base
+.INSTR sub reg64,reg64 REX.W 29 /r=2,1 CLASS=base
+.INSTR and reg64,reg64 REX.W 21 /r=2,1 CLASS=base
+.INSTR or  reg64,reg64 REX.W 09 /r=2,1 CLASS=base
+.INSTR xor reg64,reg64 REX.W 31 /r=2,1 CLASS=base
+.INSTR cmp reg64,reg64 REX.W 39 /r=2,1 CLASS=base
+
+; 32-bit siblings (see the `mov reg32,...` block above for why).
+.INSTR add reg32,reg32 REX? 01 /r=2,1 CLASS=base
+.INSTR sub reg32,reg32 REX? 29 /r=2,1 CLASS=base
+.INSTR and reg32,reg32 REX? 21 /r=2,1 CLASS=base
+.INSTR or  reg32,reg32 REX? 09 /r=2,1 CLASS=base
+.INSTR xor reg32,reg32 REX? 31 /r=2,1 CLASS=base
+.INSTR cmp reg32,reg32 REX? 39 /r=2,1 CLASS=base
+
+; 16-bit siblings (see the `mov reg16,...` block above for why).
+.INSTR add reg16,reg16 66 REX? 01 /r=2,1 CLASS=base
+.INSTR sub reg16,reg16 66 REX? 29 /r=2,1 CLASS=base
+.INSTR and reg16,reg16 66 REX? 21 /r=2,1 CLASS=base
+.INSTR or  reg16,reg16 66 REX? 09 /r=2,1 CLASS=base
+.INSTR xor reg16,reg16 66 REX? 31 /r=2,1 CLASS=base
+.INSTR cmp reg16,reg16 66 REX? 39 /r=2,1 CLASS=base
+.INSTR test reg16,reg16 66 REX? 85 /r=1,2 CLASS=base
+
+; 8-bit siblings - real Intel encoding, opcode byte ONE LESS than the
+; wide form each time (asm6.c's own encregreg(): "if(width==1)
+; opcode--"), REX8 (byte-register-sensitive), same reasoning as `mov reg8,...`
+; family above. Real byte/char comparison code (`cmp
+; al,cl`).
+.INSTR add reg8,reg8 REX8 00 /r=2,1 CLASS=base
+.INSTR sub reg8,reg8 REX8 28 /r=2,1 CLASS=base
+.INSTR and reg8,reg8 REX8 20 /r=2,1 CLASS=base
+.INSTR or  reg8,reg8 REX8 08 /r=2,1 CLASS=base
+.INSTR xor reg8,reg8 REX8 30 /r=2,1 CLASS=base
+.INSTR cmp reg8,reg8 REX8 38 /r=2,1 CLASS=base
+
+; Group 1 (opcode 0x81 /digit id): reg64 op= imm32, sign-extended.
+; Same fixed opcode byte for all six, only the ModRM /digit differs -
+; real Intel encoding, not something this table invented.
+.INSTR add reg64,imm32 REX.W 81 /0 id CLASS=base
+.INSTR or  reg64,imm32 REX.W 81 /1 id CLASS=base
+.INSTR and reg64,imm32 REX.W 81 /4 id CLASS=base
+.INSTR sub reg64,imm32 REX.W 81 /5 id CLASS=base
+.INSTR xor reg64,imm32 REX.W 81 /6 id CLASS=base
+.INSTR cmp reg64,imm32 REX.W 81 /7 id CLASS=base
+
+; 32-bit siblings.
+.INSTR add reg32,imm32 REX? 81 /0 id CLASS=base
+.INSTR or  reg32,imm32 REX? 81 /1 id CLASS=base
+.INSTR and reg32,imm32 REX? 81 /4 id CLASS=base
+.INSTR sub reg32,imm32 REX? 81 /5 id CLASS=base
+.INSTR xor reg32,imm32 REX? 81 /6 id CLASS=base
+.INSTR cmp reg32,imm32 REX? 81 /7 id CLASS=base
+
+; 16-bit siblings.
+.INSTR add reg16,imm32 66 REX? 81 /0 iw CLASS=base
+.INSTR or  reg16,imm32 66 REX? 81 /1 iw CLASS=base
+.INSTR and reg16,imm32 66 REX? 81 /4 iw CLASS=base
+.INSTR sub reg16,imm32 66 REX? 81 /5 iw CLASS=base
+.INSTR xor reg16,imm32 66 REX? 81 /6 iw CLASS=base
+.INSTR cmp reg16,imm32 66 REX? 81 /7 iw CLASS=base
+.INSTR cmp mem16,imm32 66 REX? 81 /7 iw CLASS=base
+.INSTR cmp mem32,imm32 REX? 81 /7 id CLASS=base
+.INSTR not reg32 REX? F7 /2 CLASS=base
+.INSTR not reg64 REX.W F7 /2 CLASS=base
+
+.INSTR imul reg64,reg64 REX.W 0F AF /r=1,2 CLASS=base
+.INSTR imul reg32,reg32 REX? 0F AF /r=1,2 CLASS=base
+.INSTR imul reg16,reg16 66 REX? 0F AF /r=1,2 CLASS=base
+
+.INSTR shl reg64 REX.W D3 /4 CLASS=base
+.INSTR shr reg64 REX.W D3 /5 CLASS=base
+.INSTR sar reg64 REX.W D3 /7 CLASS=base
+.INSTR shl reg32 REX? D3 /4 CLASS=base
+.INSTR shr reg32 REX? D3 /5 CLASS=base
+.INSTR sar reg32 REX? D3 /7 CLASS=base
+.INSTR shl reg16 66 REX? D3 /4 CLASS=base
+.INSTR shr reg16 66 REX? D3 /5 CLASS=base
+.INSTR sar reg16 66 REX? D3 /7 CLASS=base
+; reg8 shift-by-CL is a DIFFERENT opcode, not a REX8-only variant of
+; the D3 above - a real, confirmed gap found running the implementation's
+; external_parity measurement against real vix (main.c's own `shr al`
+; - CL preloaded with the shift count, same "shift by whatever's in
+; CL" convention every width above already uses, D0/D1 vs D2/D3 is
+; not about "shift by 1" vs "shift by CL", every one of these six
+; entries is shift-by-CL): D2/D3 split by OPERAND SIZE (8-bit vs
+; 16/32/64-bit), the same way 88/89 vs 8A/8B split mov by direction,
+; not a REX8 varant of D3 - REX8 for the same reason as every other
+; reg8 form in this table (SPL/BPL/SIL/DIL vs AH/CH/DH/BH).
+.INSTR shl reg8 REX8 D2 /4 CLASS=base
+.INSTR shr reg8 REX8 D2 /5 CLASS=base
+.INSTR sar reg8 REX8 D2 /7 CLASS=base
+
+.INSTR cqo ""       REX.W 99 CLASS=base
+.INSTR idiv reg64   REX.W F7 /7 CLASS=base
+.INSTR div  reg64   REX.W F7 /6 CLASS=base
+; cdq, not cqo - a DIFFERENT mnemonic for the same opcode byte, no REX
+; at all (six.h's own ACWD note: "CDQ for a 32-bit dividend, CQO for
+; 64-bit - same opcode, REX.W is the only difference").
+.INSTR cdq ""       99 CLASS=base
+.INSTR idiv reg32   REX? F7 /7 CLASS=base
+.INSTR div  reg32   REX? F7 /6 CLASS=base
+
+.INSTR push reg64 REX? 50 +rq CLASS=base
+.INSTR pop  reg64 REX? 58 +rq CLASS=base
+
+.INSTR ret ""     C3 CLASS=base
+.INSTR syscall "" 0F 05 CLASS=base
+
+; call rel32 -> E8 cd, with a relocation when the target is external
+.INSTR call rel32 E8 cd RELOC=R_X86_64_PC32@1 CLASS=base
+.INSTR call reg64 REX? FF /2 CLASS=base
+
+.INSTR jmp rel32 E9 cd RELOC=R_X86_64_PC32@1 CLASS=base
+.INSTR jmp reg64 REX.W FF /4 CLASS=base
+.INSTR jmp mem REX? FF /4 CLASS=base
+.INSTR je  rel32 0F 84 cd CLASS=base
+.INSTR jne rel32 0F 85 cd CLASS=base
+.INSTR jl  rel32 0F 8C cd CLASS=base
+.INSTR jle rel32 0F 8E cd CLASS=base
+.INSTR jg  rel32 0F 8F cd CLASS=base
+.INSTR jge rel32 0F 8D cd CLASS=base
+.INSTR jb  rel32 0F 82 cd CLASS=base
+.INSTR jbe rel32 0F 86 cd CLASS=base
+.INSTR ja  rel32 0F 87 cd CLASS=base
+.INSTR jae rel32 0F 83 cd CLASS=base
+.INSTR jp  rel32 0F 8A cd CLASS=base
+
+; sign/zero-extend a narrower source into a reg64 destination - three
+; REAL, separate opcode families (six.h's own AMOVSXD/AMOVZXB/AMOVZXW/
+; AMOVSXB/AMOVSXW notes have the full story on why each is genuinely
+; distinct, not a synthesized sequence): 0x63 for the dedicated 32->64
+; sign-extend, 0F B6/B7/BE/BF for the general 8/16-bit-source MOVZX/
+; MOVSX family. REX.W always forced, matching this table's own
+; reg64-only convention for every other width-parameterized opcode
+; below (see add/sub/etc above - no reg32 forms modeled either).
+.INSTR movsxd reg64,reg32 REX.W 63    /r=1,2 CLASS=base
+.INSTR movzx  reg64,reg8  REX.W 0F B6 /r=1,2 CLASS=base
+.INSTR movzx  reg64,reg16 REX.W 0F B7 /r=1,2 CLASS=base
+.INSTR movsx  reg64,reg8  REX.W 0F BE /r=1,2 CLASS=base
+.INSTR movsx  reg64,reg16 REX.W 0F BF /r=1,2 CLASS=base
+; 32-bit DESTINATION siblings (six.h's own note: `width` here is the
+; DESTINATION's, 4 or 8 - both real, e.g. promoting a char to `int`
+; before further widening to `long`). No 32-bit movsxd - that opcode
+; IS the 32->64 widening, a 32-bit destination makes no sense for it.
+.INSTR movzx  reg32,reg8  REX? 0F B6 /r=1,2 CLASS=base
+.INSTR movzx  reg32,reg16 REX? 0F B7 /r=1,2 CLASS=base
+.INSTR movsx  reg32,reg8  REX? 0F BE /r=1,2 CLASS=base
+.INSTR movsx  reg32,reg16 REX? 0F BF /r=1,2 CLASS=base
+; 16-bit DESTINATION - a real, confirmed gap found compiling real Lua
+; 5.5 (lcode.c/lparser.c both promote a char field to a short local
+; via `movzx ax,al`) during the implementation's external_parity measurement - 66
+; prefix before REX?, same ordering as every other reg16 form above
+; (mov/add/sub/...). Only the reg8 source is added here, not a
+; matching movsx reg16,reg8: no real program compiled so far emits
+; that shape - same "don't build it before a real difference proves
+; it's needed" rule the rest of this table already follows.
+.INSTR movzx  reg16,reg8  66 REX? 0F B6 /r=1,2 CLASS=base
+
+; scalar double SSE2 (F2 0F xx family - see six.h's own AMOVSD note on
+; why the prefix is unconditional, not width-gated like 66 elsewhere)
+.INSTR movsd xmm,xmm F2 0F 10 /r=1,2 CLASS=sse2
+; movsd xmm, mem / movsd mem, xmm - a float LOCAL's own [rbp+disp] stack
+; slot (six.h's own AMOVSD note: "EXCEPT AMOVSD's own Dmem/Dabs forms").
+; REX? here too, unlike the xmm,xmm form above - a real, confirmed bug
+; found running the implementation (the table-driven toolchain): the XMM
+; operand never needs REX (max index 7, six.h's own note), but the
+; MEMORY operand's own BASE register can still be an extended GP
+; register (r8-r15, e.g. a scratch spill through r11) needing REX.B -
+; independent of the other operand ever being XMM. Silently omitting
+; REX here encoded a completely different base register (`[r11+0]`
+; came out as `[rbx+0]` - same low 3 bits, no REX.B to supply the 4th).
+.INSTR movsd xmm,mem F2 REX? 0F 10 /r=1,2 CLASS=sse2
+.INSTR movsd mem,xmm F2 REX? 0F 11 /r=2,1 CLASS=sse2
+; movsd xmm, [label] / movsd [label], xmm - a float GLOBAL's own value,
+; RIP-relative dereference - same `ripmem` role as `mov`'s own forms above.
+.INSTR movsd xmm,ripmem F2 0F 10 /rip=1 cd RELOC=R_X86_64_PC32@2 CLASS=sse2
+.INSTR movsd ripmem,xmm F2 0F 11 /rip=2 cd=1 RELOC=R_X86_64_PC32@1 CLASS=sse2
+.INSTR addsd xmm,xmm F2 0F 58 /r=1,2 CLASS=sse2
+.INSTR subsd xmm,xmm F2 0F 5C /r=1,2 CLASS=sse2
+.INSTR mulsd xmm,xmm F2 0F 59 /r=1,2 CLASS=sse2
+.INSTR divsd xmm,xmm F2 0F 5E /r=1,2 CLASS=sse2
+; xorpd, not xorsd - real Intel encoding (six.h's own AXORPD note: used
+; to negate a double, opcode/prefix borrowed from the PACKED double
+; family same as UCOMISD is, not the scalar F2 one).
+.INSTR xorpd xmm,xmm 66 0F 57 /r=1,2 CLASS=sse2
+; ucomisd - also the packed-family 66 prefix, not F2 (six.h's own note).
+.INSTR ucomisd xmm,xmm 66 0F 2E /r=1,2 CLASS=sse2
+; int<->double conversion - the one opcode pair with one XMM and one GP
+; operand at once (six.h's own note). REX.W forced: this table only
+; models the 64-bit-source/dest form, same reg64-only convention as
+; movsxd/movzx/movsx above.
+.INSTR cvtsi2sd  xmm,reg64 F2 REX.W 0F 2A /r=1,2 CLASS=sse2
+.INSTR cvttsd2si reg64,xmm F2 REX.W 0F 2C /r=1,2 CLASS=sse2
+; 32-bit SOURCE/DEST siblings (six.h's own note: "int32 or, with rexw,
+; int64" - both real widths, e.g. `(double)some_int` vs `(double)some_long`).
+.INSTR cvtsi2sd  xmm,reg32 F2 REX? 0F 2A /r=1,2 CLASS=sse2
+.INSTR cvttsd2si reg32,xmm F2 REX? 0F 2C /r=1,2 CLASS=sse2
+
+; ---- atomics, barriers and the rest of what GNU inline asm needs ----
+; (musl's arch/x86_64/{atomic,pthread}_arch.h, written in AT&T syntax; the
+; assembler reverses AT&T's source,dest into this table's dst,src order).
+; `mem` is any addressing form encode.c's emitmem() builds ([base+disp],
+; [base+index*scale+disp], absolute [disp32] with a %fs:/%gs: prefix);
+; `memNN` additionally requires an AT&T size suffix (`incl`, `orq`) - for
+; the forms with no register operand to imply the width.
+
+; `lock ; insn` arrives as two statements; the prefix byte simply comes
+; first in the stream, exactly where the CPU wants it.
+.INSTR lock "" F0 CLASS=base
+.INSTR pause "" F3 90 CLASS=base
+.INSTR hlt "" F4 CLASS=base
+.INSTR mfence "" 0F AE F0 CLASS=base
+.INSTR lfence "" 0F AE E8 CLASS=base
+.INSTR sfence "" 0F AE F8 CLASS=base
+.INSTR nop "" 90 CLASS=base
+
+; cmpxchg r/m, r  (0F B1 /r) - AT&T `cmpxchg %ecx,(%rdi)`
+.INSTR cmpxchg mem,reg64 REX.W 0F B1 /r=2,1 CLASS=base
+.INSTR cmpxchg mem,reg32 REX? 0F B1 /r=2,1 CLASS=base
+; xadd r/m, r  (0F C1 /r)
+.INSTR xadd mem,reg64 REX.W 0F C1 /r=2,1 CLASS=base
+.INSTR xadd mem,reg32 REX? 0F C1 /r=2,1 CLASS=base
+; xchg r/m, r  (87 /r) - either operand order is the same instruction
+.INSTR xchg mem,reg64 REX.W 87 /r=2,1 CLASS=base
+.INSTR xchg mem,reg32 REX? 87 /r=2,1 CLASS=base
+.INSTR xchg reg64,mem REX.W 87 /r=1,2 CLASS=base
+.INSTR xchg reg32,mem REX? 87 /r=1,2 CLASS=base
+
+; read-modify-write on memory with a register source
+.INSTR and mem,reg64 REX.W 21 /r=2,1 CLASS=base
+.INSTR and mem,reg32 REX? 21 /r=2,1 CLASS=base
+.INSTR or  mem,reg64 REX.W 09 /r=2,1 CLASS=base
+.INSTR or  mem,reg32 REX? 09 /r=2,1 CLASS=base
+.INSTR xor mem,reg64 REX.W 31 /r=2,1 CLASS=base
+.INSTR xor mem,reg32 REX? 31 /r=2,1 CLASS=base
+.INSTR add mem,reg64 REX.W 01 /r=2,1 CLASS=base
+.INSTR add mem,reg32 REX? 01 /r=2,1 CLASS=base
+.INSTR add reg64,mem REX.W 03 /r=1,2 CLASS=base
+.INSTR add reg32,mem REX? 03 /r=1,2 CLASS=base
+.INSTR sub mem,reg64 REX.W 29 /r=2,1 CLASS=base
+.INSTR sub mem,reg32 REX? 29 /r=2,1 CLASS=base
+.INSTR sub reg64,mem REX.W 2B /r=1,2 CLASS=base
+.INSTR sub reg32,mem REX? 2B /r=1,2 CLASS=base
+.INSTR test mem,reg64 REX.W 85 /r=2,1 CLASS=base
+.INSTR test mem,reg32 REX? 85 /r=2,1 CLASS=base
+
+; ... with an 8-bit immediate (83 /digit ib), size from the AT&T suffix
+.INSTR or  mem32,imm8 REX? 83 /1 ib CLASS=base
+.INSTR or  mem64,imm8 REX.W 83 /1 ib CLASS=base
+.INSTR and mem32,imm8 REX? 83 /4 ib CLASS=base
+.INSTR and mem64,imm8 REX.W 83 /4 ib CLASS=base
+.INSTR and mem8,imm8 REX? 80 /4 ib CLASS=base
+.INSTR add mem32,imm8 REX? 83 /0 ib CLASS=base
+.INSTR add mem64,imm8 REX.W 83 /0 ib CLASS=base
+.INSTR add mem32,imm32 REX? 81 /0 id CLASS=base
+.INSTR sub mem32,imm8 REX? 83 /5 ib CLASS=base
+.INSTR sub mem64,imm8 REX.W 83 /5 ib CLASS=base
+
+; inc / dec (FF /0, FF /1)
+.INSTR inc mem32 REX? FF /0 CLASS=base
+.INSTR inc mem64 REX.W FF /0 CLASS=base
+.INSTR dec mem32 REX? FF /1 CLASS=base
+.INSTR dec mem64 REX.W FF /1 CLASS=base
+.INSTR inc reg32 REX? FF /0 CLASS=base
+.INSTR inc reg64 REX.W FF /0 CLASS=base
+.INSTR dec reg32 REX? FF /1 CLASS=base
+.INSTR dec reg64 REX.W FF /1 CLASS=base
+
+; GAS size-suffixed forms whose width cannot be inferred from a register.
+.INSTR movl mem32,imm32 REX? C7 /0 id CLASS=base
+.INSTR popq mem REX? 8F /0 CLASS=base
+.INSTR pushq mem REX? FF /6 CLASS=base
+.INSTR pushq imm32 68 id CLASS=base
+.INSTR movzbq reg64,reg8 REX.W 0F B6 /r=1,2 CLASS=base
+
+; port I/O (musl's <sys/io.h>): fixed accumulator and DX, or an 8-bit port
+.INSTR outb dx,al EE CLASS=base
+.INSTR outw dx,ax 66 EF CLASS=base
+.INSTR outl dx,eax EF CLASS=base
+.INSTR outb imm8,al E6 ib=1 CLASS=base
+.INSTR outw imm8,ax 66 E7 ib=1 CLASS=base
+.INSTR outl imm8,eax E7 ib=1 CLASS=base
+.INSTR inb al,dx EC CLASS=base
+.INSTR inw ax,dx 66 ED CLASS=base
+.INSTR inl eax,dx ED CLASS=base
+.INSTR inb al,imm8 E4 ib CLASS=base
+.INSTR inw ax,imm8 66 E5 ib CLASS=base
+.INSTR inl eax,imm8 E5 ib CLASS=base
+
+; string port I/O (used with rep)
+.INSTR insb "" 6C CLASS=base
+.INSTR insw "" 66 6D CLASS=base
+.INSTR insl "" 6D CLASS=base
+.INSTR outsb "" 6E CLASS=base
+.INSTR outsw "" 66 6F CLASS=base
+.INSTR outsl "" 6F CLASS=base
+
+; bit scan
+.INSTR bsf reg64,reg64 REX.W 0F BC /r=1,2 CLASS=base
+.INSTR bsf reg32,reg32 REX? 0F BC /r=1,2 CLASS=base
+.INSTR bsr reg64,reg64 REX.W 0F BD /r=1,2 CLASS=base
+.INSTR bsr reg32,reg32 REX? 0F BD /r=1,2 CLASS=base
+
+; ---- single precision (C `float`): the F3-prefixed SS siblings of the SD
+; records above, plus the SS<->SD and int<->SS conversions. six.h's
+; AMOVSD/AADDSD/.../AUCOMISD take `width` 4 for these (asm6.c).
+.INSTR movss xmm,xmm F3 0F 10 /r=1,2 CLASS=sse2
+.INSTR movss xmm,mem F3 REX? 0F 10 /r=1,2 CLASS=sse2
+.INSTR movss mem,xmm F3 REX? 0F 11 /r=2,1 CLASS=sse2
+.INSTR movss xmm,ripmem F3 0F 10 /rip=1 cd RELOC=R_X86_64_PC32@2 CLASS=sse2
+.INSTR movss ripmem,xmm F3 0F 11 /rip=2 cd=1 RELOC=R_X86_64_PC32@1 CLASS=sse2
+.INSTR addss xmm,xmm F3 0F 58 /r=1,2 CLASS=sse2
+.INSTR subss xmm,xmm F3 0F 5C /r=1,2 CLASS=sse2
+.INSTR mulss xmm,xmm F3 0F 59 /r=1,2 CLASS=sse2
+.INSTR divss xmm,xmm F3 0F 5E /r=1,2 CLASS=sse2
+; ucomiss has no mandatory prefix at all (UCOMISD's 66 picks the double form)
+.INSTR ucomiss xmm,xmm 0F 2E /r=1,2 CLASS=sse2
+.INSTR cvtss2sd xmm,xmm F3 0F 5A /r=1,2 CLASS=sse2
+.INSTR cvtsd2ss xmm,xmm F2 0F 5A /r=1,2 CLASS=sse2
+.INSTR cvtsi2ss xmm,reg64 F3 REX.W 0F 2A /r=1,2 CLASS=sse2
+.INSTR cvtsi2ss xmm,reg32 F3 REX? 0F 2A /r=1,2 CLASS=sse2
+.INSTR cvttss2si reg64,xmm F3 REX.W 0F 2C /r=1,2 CLASS=sse2
+.INSTR cvttss2si reg32,xmm F3 REX? 0F 2C /r=1,2 CLASS=sse2
+
+; ---- x87 (C `long double`, 80-bit extended) - AT&T/GNU mnemonics ----
+; six.h's AFLD/AFSTP/AFILD/AFISTTP take the memory operand's size as `width`;
+; here the size is part of the mnemonic, exactly as GNU as spells it.
+.INSTR flds  mem D9 /0 CLASS=x87
+.INSTR fldl  mem DD /0 CLASS=x87
+.INSTR fldt  mem DB /5 CLASS=x87
+.INSTR fstps mem D9 /3 CLASS=x87
+.INSTR fsts  mem D9 /2 CLASS=x87
+.INSTR fstpl mem DD /3 CLASS=x87
+.INSTR fstpt mem DB /7 CLASS=x87
+.INSTR fildl  mem DB /0 CLASS=x87
+.INSTR fildll mem DF /5 CLASS=x87
+.INSTR fistpl  mem DB /3 CLASS=x87
+.INSTR fistl   mem DB /2 CLASS=x87
+.INSTR fistpll mem DF /7 CLASS=x87
+.INSTR fisttpl  mem DB /1 CLASS=x87
+.INSTR fisttpll mem DD /1 CLASS=x87
+.INSTR fnstcw mem D9 /7 CLASS=x87
+.INSTR fstcw  mem 9B D9 /7 CLASS=x87
+.INSTR fldcw  mem D9 /5 CLASS=x87
+.INSTR stmxcsr mem 0F AE /3 CLASS=sse2
+.INSTR ldmxcsr mem 0F AE /2 CLASS=sse2
+; operand-less x87 instructions (only the ones GNU inline asm and musl's
+; x86_64 .s files use; the compiler's own AFOP emits its two opcode bytes
+; directly)
+.INSTR fabs "" D9 E1 CLASS=x87
+.INSTR fchs "" D9 E0 CLASS=x87
+.INSTR fsqrt "" D9 FA CLASS=x87
+.INSTR frndint "" D9 FC CLASS=x87
+.INSTR fprem "" D9 F8 CLASS=x87
+.INSTR fprem1 "" D9 F5 CLASS=x87
+.INSTR f2xm1 "" D9 F0 CLASS=x87
+.INSTR fld1 "" D9 E8 CLASS=x87
+.INSTR fldz "" D9 EE CLASS=x87
+.INSTR fxam "" D9 E5 CLASS=x87
+.INSTR fscale "" D9 FD CLASS=x87
+.INSTR fyl2x "" D9 F1 CLASS=x87
+.INSTR fpatan "" D9 F3 CLASS=x87
+.INSTR fsin "" D9 FE CLASS=x87
+.INSTR fcos "" D9 FF CLASS=x87
+.INSTR fnstsw ax DF E0 CLASS=x87
+.INSTR fnclex "" DB E2 CLASS=x87
+.INSTR fnstenv mem D9 /6 CLASS=x87
+.INSTR fldenv  mem D9 /4 CLASS=x87
+; x87 stack-register forms used by musl. The opcode embeds the stack index.
+.INSTR fld st0 D9 C0 CLASS=x87
+.INSTR fld st1 D9 C1 CLASS=x87
+.INSTR fld st2 D9 C2 CLASS=x87
+.INSTR fld st3 D9 C3 CLASS=x87
+.INSTR fld st4 D9 C4 CLASS=x87
+.INSTR fstp st0 DD D8 CLASS=x87
+.INSTR fstp st1 DD D9 CLASS=x87
+.INSTR fstp st2 DD DA CLASS=x87
+.INSTR fxch st0 D9 C8 CLASS=x87
+.INSTR fxch st1 D9 C9 CLASS=x87
+.INSTR fxch st2 D9 CA CLASS=x87
+.INSTR fucomip st0,st1 DF E9 CLASS=x87
+.INSTR fadd st0,st1 D8 C1 CLASS=x87
+.INSTR fadd st0,st2 D8 C2 CLASS=x87
+.INSTR fadd st0 D8 C0 CLASS=x87
+.INSTR fadd st1 D8 C1 CLASS=x87
+.INSTR fadd st2 D8 C2 CLASS=x87
+.INSTR fsub st1,st0 DC E8 CLASS=x87
+.INSTR fsub st0,st1 D8 E1 CLASS=x87
+.INSTR fsub st0,st2 D8 E2 CLASS=x87
+.INSTR fsub st0 D8 E0 CLASS=x87
+.INSTR fsub st1 D8 E1 CLASS=x87
+.INSTR fsub st2 D8 E2 CLASS=x87
+.INSTR fmul st0,st1 D8 C9 CLASS=x87
+.INSTR fmul st0,st2 D8 CA CLASS=x87
+.INSTR fmul st1,st0 DC C8 CLASS=x87
+.INSTR fmul st2,st0 DC C9 CLASS=x87
+.INSTR faddp "" DE C1 CLASS=x87
+.INSTR faddp st1,st0 DE C1 CLASS=x87
+.INSTR faddp st2,st0 DE C2 CLASS=x87
+.INSTR faddp st3,st0 DE C3 CLASS=x87
+.INSTR faddp st4,st0 DE C4 CLASS=x87
+.INSTR fmulp "" DE C9 CLASS=x87
+.INSTR fmulp st1,st0 DE C9 CLASS=x87
+.INSTR fmulp st2,st0 DE CA CLASS=x87
+.INSTR fsubp st4,st0 DE EC CLASS=x87
+.INSTR fsubrp "" DE E1 CLASS=x87
+.INSTR fsubrp st1,st0 DE E1 CLASS=x87
+.INSTR fsubrp st1 DE E1 CLASS=x87
+.INSTR fdiv st0,st1 D8 F1 CLASS=x87
+.INSTR fdiv st0 D8 F0 CLASS=x87
+.INSTR fdiv st1 D8 F1 CLASS=x87
+.INSTR fdiv st2 D8 F2 CLASS=x87
+; SSE pieces musl's x86_64 math inlines
+.INSTR sqrtsd xmm,xmm F2 0F 51 /r=1,2 CLASS=sse2
+.INSTR sqrtss xmm,xmm F3 0F 51 /r=1,2 CLASS=sse2
+.INSTR cvtsd2si reg64,xmm F2 REX.W 0F 2D /r=1,2 CLASS=sse2
+.INSTR cvtsd2si reg32,xmm F2 REX? 0F 2D /r=1,2 CLASS=sse2
+.INSTR cvtss2si reg64,xmm F3 REX.W 0F 2D /r=1,2 CLASS=sse2
+.INSTR cvtss2si reg32,xmm F3 REX? 0F 2D /r=1,2 CLASS=sse2
+.INSTR pcmpeqd xmm,xmm 66 0F 76 /r=1,2 CLASS=sse2
+.INSTR andps xmm,xmm 0F 54 /r=1,2 CLASS=sse2
+.INSTR psrlq xmm,imm8 66 0F 73 /2 ib CLASS=sse2
+.INSTR psrld xmm,imm8 66 0F 72 /2 ib CLASS=sse2
+.INSTR psllq xmm,imm8 66 0F 73 /6 ib CLASS=sse2
+
+
+; ---- string ops + REP prefix (musl x86_64 memcpy/memset/memmove .s) ----
+.INSTR rep "" F3 CLASS=base
+.INSTR repe "" F3 CLASS=base
+.INSTR repz "" F3 CLASS=base
+.INSTR repne "" F2 CLASS=base
+.INSTR repnz "" F2 CLASS=base
+.INSTR movsb "" A4 CLASS=base
+.INSTR movsq "" REX.W A5 CLASS=base
+.INSTR stosq "" REX.W AB CLASS=base
+; GAS aliases used by musl .s
+.INSTR jc  rel32 0F 82 cd CLASS=base
+.INSTR jz  rel32 0F 84 cd CLASS=base
+.INSTR jnz rel32 0F 85 cd CLASS=base
+.INSTR js  rel32 0F 88 cd CLASS=base
+.INSTR std "" FD CLASS=base
+.INSTR cld "" FC CLASS=base
+.INSTR test reg64,reg64 REX.W 85 /r=1,2 CLASS=base
+.INSTR test reg32,reg32 REX? 85 /r=1,2 CLASS=base
+.INSTR test reg64,imm32 REX.W F7 /0 id CLASS=base
+.INSTR test reg32,imm32 REX? F7 /0 id CLASS=base
+.INSTR test reg8,imm8 REX? F6 /0 ib CLASS=base
+.INSTR fldln2 "" D9 ED CLASS=x87
+.INSTR fldlg2 "" D9 EC CLASS=x87
+.INSTR fldl2e "" D9 EA CLASS=x87
+.INSTR fldl2t "" D9 E9 CLASS=x87
+.INSTR shr reg64,imm8 REX.W C1 /5 ib CLASS=base
+.INSTR shr reg32,imm8 REX? C1 /5 ib CLASS=base
+.INSTR shl reg64,imm8 REX.W C1 /4 ib CLASS=base
+.INSTR shl reg32,imm8 REX? C1 /4 ib CLASS=base
+; ADC r/m,r (11): reg field is the SOURCE (Intel operand 2), like add/sub.
+; Was /r=1,2: musl longjmp's `adc %esi,%eax` became `adc %eax,%esi`,
+; so setjmp always returned 0 after longjmp.
+.INSTR adc reg64,reg64 REX.W 11 /r=2,1 CLASS=base
+.INSTR adc reg32,reg32 REX? 11 /r=2,1 CLASS=base
+.INSTR fyl2xp1 "" D9 F9 CLASS=x87

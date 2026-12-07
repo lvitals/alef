@@ -1,0 +1,6 @@
+offset after write 26
+rdline [line 1] len 7
+getc x again x rune e7
+read 5 [third] offset 16
+seek+rdstr [line 1]
+to stdout via Biobuf 42

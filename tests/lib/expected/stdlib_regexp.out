@@ -1,0 +1,9 @@
+a+b ~ xxaaabyy: [aaab]
+^([a-z]+)@([a-z.]+)$ ~ ken@plan.bell: [ken@plan.bell] [ken] [plan.bell]
+^([a-z]+)@([a-z.]+)$ ~ ken@plan9.bell: no
+(foo|bar)baz ~ xxbarbaz: [barbaz] [bar]
+[0-9]+\.[0-9]* ~ pi=3.14159: [3.14159]
+^abc ~ xabc: no
+a(b: compile error: unmatched left paren
+regsub [42:key (key=42)]
+rregexec 1 at 1 len 2

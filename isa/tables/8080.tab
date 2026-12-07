@@ -1,0 +1,415 @@
+; 8080.tab - Intel 8080: the root of the Z80 family tables, in this
+; project's Z80 spelling ("bytes"-style, variable-length encoding - see
+; the table-format contract). Every processor of the family descends from
+; it and includes it, the way TASM keeps one table per processor
+; (tasm85.tab, tasm80.tab), each child adding what it brought:
+;
+;   8080.tab  Intel 8080
+;    `- z80.tab   Zilog Z80        (includes 8080.tab)
+;        |- z180.tab  Zilog Z180   (includes z80.tab)
+;        |   `- ez80.tab  Zilog eZ80  (includes z180.tab)
+;        |- r800.tab  ASCII R800   (includes z80.tab)
+;        `- z280.tab  Zilog Z280   (includes z80.tab)
+;
+; Every table is an architecture of its own (-march=8080, -march=z80,
+; -march=ez80, ...): it names itself with .ARCH before including its
+; parent, and tab2c generates it with exactly the instructions of the
+; classes its own .CPU executes - the inherited ones it still runs, none
+; it does not (r800 leaves out the Z80's undocumented forms). The header
+; below (object format, word size) and the relocation are the family's,
+; declared once here. Verified against the emulator (tools/cpm -m <cpu>)
+; and the n80 assembler (make test-cpus).
+;
+; Z80 has NO ModRM equivalent at all: most opcodes instead embed a
+; 3-bit register code (or, for BIT/RES/SET, a literal 3-bit bit
+; number) directly into specific bit positions of a literal opcode
+; byte - the real reason isa/tab_runtime.h/alef-as/encode.c gained a
+; new `/f=N:W@S` token this same session (the table-format contract's own
+; note on it) - x86's `+r` only ever folds ONE register into the
+; FIXED low 3 bits, nowhere near general enough.
+
+.ARCH        8080
+.ENDIAN      little
+; Z80 is an 8-bit CPU with a 16-bit address space - no single "native
+; word size" the way a real GPR-file CPU has one. 2 (bytes), matching
+; the address/register-PAIR width (BC/DE/HL/SP/PC), since that's the
+; width every real absolute address/16-bit immediate in this table
+; actually needs (RelAbs16, `iw` tokens) - the more common convention
+; for describing a byte-oriented CPU's own "pointer width".
+.WORDSIZE    2
+.INSNALIGN   1
+; No hardware stack-alignment requirement (Z80's SP is just a 16-bit
+; register, decremented by exactly 2 per PUSH/CALL - never required to
+; sit on any particular boundary) and no red-zone concept (nothing
+; below SP is ever implicitly safe to use - every real access goes
+; through an explicit PUSH/POP or (SP+n) addressing this subset
+; doesn't even implement) - 1/0 are real values, not placeholders.
+.STACKALIGN  1
+.REDZONE     0
+.ELFMACHINE  0
+.ENCSTYLE    bytes
+
+; ---- registers ----
+; `enc` = the REAL Z80 3-bit (8-bit regs) / 2-bit (register pairs)
+; field value straight out of the Zilog spec - this is what makes
+; `/f=N:W@S`'s own `g_arch->regs[op->u.reg].enc` folding correct with
+; zero per-register special-casing, same reasoning x86_64.tab's own
+; `enc` note gives for six.h's Rax..R15.
+;
+; `(hl)` (memory via HL, no displacement) is declared as an ORDINARY
+; 8-bit register rather than a real memory operand (`OP_MEM`) on
+; purpose: Z80's own 3-bit "r" field slot 110 IS "(HL)" - it shares
+; the exact same field space as B/C/D/E/H/L/A, with no separate
+; addressing-mode machinery to model. `(ix+d)`/`(iy+d)` (real Z80
+; memory operands that DO need a runtime displacement byte) are
+; deliberately NOT in this subset yet - a real, separate mechanism
+; (their own DD/FD prefix byte, plus a displacement operand after the
+; opcode) that no test program written for THIS pass needs.
+;
+; Real Z80 hardware quirk this subset does NOT guard against:
+; `LD (HL),(HL)` (dst=110,src=110) is not `LD r,r'` at all - it's the
+; single illegal encoding 0x76 (HALT). Not guarded here (this table
+; has no per-operand-PAIR exclusion mechanism); simply never write
+; that exact combination.
+.REG b R8 0 1
+.REG c R8 1 1
+.REG d R8 2 1
+.REG e R8 3 1
+.REG h R8 4 1
+.REG l R8 5 1
+.REG (hl) R8 6 1
+.REG a R8 7 1
+
+; BC/DE/HL: shared by BOTH the `rr` role (LD rr,nn/INC rr/ADD HL,rr -
+; joined by SP) and the `qq` role (PUSH qq/POP qq - joined by AF
+; instead) - real Z80 quirk, the 2-bit `PP` field's value `11` means
+; SP in most contexts but AF specifically in PUSH/POP. SP/AF get their
+; OWN class each (same `enc`=3) so alef-as/encode.c's own `rr`/`qq`
+; role checks can tell them apart - see that file's own note.
+.REG bc RR16 0 2
+.REG de RR16 1 2
+.REG hl RR16 2 2
+.REG sp SP16 3 2 sp
+.REG af AF16 3 2
+
+; `(bc)`/`(de)` - fake registers, same trick as `(hl)` (this file's
+; own note above), used ONLY by the 4 real fixed-opcode LD A,(BC)/
+; LD A,(DE)/LD (BC),A/LD (DE),A forms (`ldabc`/`ldade`/`stabc`/
+; `stade` below) - never folded (no ENCODING token ever reads their
+; `enc`), so both class name and `enc` value are placeholders, unlike
+; every other `.REG` in this file.
+.REG (bc) MEMPAIR 0 1
+.REG (de) MEMPAIR 1 1
+
+; ---- relocations ----
+
+.RELOC R_Z80_ADDR16 size=2 pcrel=0
+
+; ---- instruction class and processor ----
+; i8080: an Intel 8080 instruction (first byte is not one of the
+; Z80-only opcodes 08 10 18 20 28 30 38 CB D9 DD ED FD). Every
+; processor of the family executes it.
+.CLASS i8080=0x1
+
+.CPU 8080 classes=i8080
+
+; ---- instructions ----
+; Accumulator implicit (real Z80 syntax always writes it - `ADD A,B` -
+; but it's never encoded as a field, so this table's own ARGS drops it
+; entirely: `add b` means "ADD A,B". Same reasoning `six_object()`
+; doesn't spell out an implicit RAX/RDX pairing in six.h's own opcode
+; names - a real, deliberate DSL choice, not real-Z80-syntax fidelity
+; (the table-format contract's own note: ARGS is this project's OWN operand
+; DSL, alef-as's parsing concern, not a requirement to match any real
+; external assembler's exact spelling).
+
+; LD r,n - 00DDD110, D folded at bits 5:3, then the immediate byte.
+.INSTR ld r8,imm8 06 /f=1:3@3 ib CLASS=i8080
+
+; LD r,r' - 01DDDSSS, D at bits 5:3, S at bits 2:0 - two /f tokens
+; folding TWO different operands into the SAME literal byte, exactly
+; the real gap /f was added to close.
+.INSTR ld r8,r8 40 /f=1:3@3 /f=2:3@0 CLASS=i8080
+
+; LD rr,nn - 00PP0001, P at bits 5:4 (a 2-bit field - width=2).
+.INSTR ld rr,imm16 01 /f=1:2@4 iw CLASS=i8080
+
+; `LD (nn),HL` (0x22 + 2-byte LE absolute address, HL implicit - the
+; real, fixed, non-folded encoding) - own mnemonic (not "ld", to avoid
+; needing a dedicated "this operand must literally be hl" role check
+; for a single fixed-register instruction): stores HL's own value at
+; an absolute address. This table's real test-program trigger: the
+; CP/M emulator's own HI-TECH-C exit-code convention reads a 16-bit
+; word from guest memory 0x0080 (../cpm/cpm.c:2196) - `sthl 0x0080`
+; is how a real test program's own last instruction writes its result
+; there before terminating.
+.INSTR sthl addr16 22 iw CLASS=i8080
+; `ld hl,(nn)` with a literal address - the counterpart of sthl (`ld hl,(sym)`
+; only takes a symbol); used for 8080-style code that carries absolute addresses.
+.INSTR ldhl addr16 2A iw CLASS=i8080
+
+; INC r / DEC r - 00RRR100 / 00RRR101, R at bits 5:3.
+.INSTR inc r8 04 /f=1:3@3 CLASS=i8080
+.INSTR dec r8 05 /f=1:3@3 CLASS=i8080
+
+; ALU A,r (accumulator implicit, see this table's own header note) -
+; 10OOORRR, R at bits 2:0. O (the operation - ADD=0,ADC=1,SUB=2,
+; SBC=3,AND=4,XOR=5,OR=6,CP=7) is baked into each mnemonic's own base
+; byte, not folded - it's a MNEMONIC choice (which real instruction
+; this is), never a per-assembly-operand value.
+.INSTR add r8 80 /f=1:3@0 CLASS=i8080
+.INSTR sub r8 90 /f=1:3@0 CLASS=i8080
+.INSTR and r8 A0 /f=1:3@0 CLASS=i8080
+.INSTR xor r8 A8 /f=1:3@0 CLASS=i8080
+.INSTR or  r8 B0 /f=1:3@0 CLASS=i8080
+.INSTR cp  r8 B8 /f=1:3@0 CLASS=i8080
+
+; ALU A,n - message 1 groups 5/8's own immediate forms (ADC/SBC's own
+; immediate siblings, CE/DE, are declared right after they exist below
+; - `adc`/`sbc` themselves aren't defined yet at this point in the
+; file). Each is its own fixed opcode (no shared base+fold pattern the
+; way the register forms have - the immediate forms were never part
+; of the 10OOORRR scheme to begin with).
+.INSTR add imm8 C6 ib CLASS=i8080
+.INSTR sub imm8 D6 ib CLASS=i8080
+.INSTR and imm8 E6 ib CLASS=i8080
+.INSTR xor imm8 EE ib CLASS=i8080
+.INSTR or  imm8 F6 ib CLASS=i8080
+.INSTR cp  imm8 FE ib CLASS=i8080
+
+; PUSH qq / POP qq - 11PP0101 / 11PP0001, P at bits 5:4.
+.INSTR push qq C5 /f=1:2@4 CLASS=i8080
+.INSTR pop  qq C1 /f=1:2@4 CLASS=i8080
+
+; CALL nn / RET - CD + 2-byte LE absolute address / C9, no folding.
+.INSTR call addr16 CD iw CLASS=i8080
+.INSTR ret "" C9 CLASS=i8080
+
+; RST 0 - 0xC7, a single fixed literal byte (real Z80 "restart"
+; encoding is 11ttt111, t=vector/8 - only vector 0 is declared here,
+; this subset's own real trigger: jumping to address 0x0000 is CP/M's
+; own warm-boot vector, ../cpm/cpm.c's own real program-termination
+; trap (confirmed this session, cpm.c:2188-2196) - the other 7 real
+; RST vectors have no trigger in this test program at all).
+.INSTR rst0 "" C7 CLASS=i8080
+
+; ---- Phase 1: rest of the documented, non-indexed (no IX/IY) set ----
+
+; ADC/SBC A,r - same 10OOORRR pattern as the existing ADD/SUB/AND/
+; XOR/OR/CP r8 records, O=1(ADC)/3(SBC).
+.INSTR adc r8 88 /f=1:3@0 CLASS=i8080
+.INSTR sbc r8 98 /f=1:3@0 CLASS=i8080
+.INSTR adc imm8 CE ib CLASS=i8080
+.INSTR sbc imm8 DE ib CLASS=i8080
+
+; LD A,(BC)/(DE) and LD (BC)/(DE),A - fully fixed, no fold (real Z80
+; has no OTHER register pair usable here) - dedicated mnemonics, same
+; "st"-prefix-means-store convention `sthl` already established.
+.INSTR ldabc "" 0A CLASS=i8080
+.INSTR ldade "" 1A CLASS=i8080
+.INSTR stabc "" 02 CLASS=i8080
+.INSTR stade "" 12 CLASS=i8080
+
+; LD A,(nn) / LD (nn),A - real absolute addressing, addr16 role.
+.INSTR lda addr16 3A iw CLASS=i8080
+.INSTR sta addr16 32 iw CLASS=i8080
+
+; LD HL,(nn) (load - the existing `sthl` is the STORE direction, 0x22;
+; this is the matching LOAD, 0x2A) plus `ld addr16,hl` as an
+; alternate, generic-pattern-consistent spelling of `sthl` itself
+; (kept alongside `sthl`, not replacing it - existing test programs
+; already depend on that exact mnemonic).
+;
+; `ripmem` (x86's own `[symbol]`-dereference role, reused as-is - see
+; alef-as/encode.c's own note) - NOT `addr16` - for the LOAD-FROM-
+; memory direction specifically: a real, confirmed ambiguity found
+; writing this session's own Z80 test programs. `LD HL,nn` (opcode
+; 0x21, "the value IS nn" - imm16's own new label-accepting form,
+; right above) and `LD HL,(nn)` (opcode 0x2A, "the value is stored AT
+; address nn") are genuinely different real Z80 instructions that both
+; want to accept a bare LABEL as their operand - real Z80 syntax
+; disambiguates with parens, so this DSL now does too (`ld hl,label`
+; = address-of, `ld hl,(label)` = dereference). The STORE direction
+; (`ld addr16,hl`/`sthl`, opcode 0x22) has no such competing
+; interpretation to disambiguate from (storing TO a computed address
+; is unambiguous either way) - stays plain `addr16`, no parens needed.
+.INSTR ld hl,ripmem 2A iw CLASS=i8080
+.INSTR ld addr16,hl 22 iw=1 CLASS=i8080
+
+; LD SP,HL - fixed, no fold.
+.INSTR ld sp,hl F9 CLASS=i8080
+
+; EX DE,HL (both operands literal-named registers, no fold needed at
+; all) / EX (SP),HL (dedicated mnemonic - "the real SP-relative memory
+; operand" doesn't fit any role that exists yet; not worth building
+; machinery for one instruction).
+.INSTR ex de,hl EB CLASS=i8080
+.INSTR exsphl "" E3 CLASS=i8080
+
+; ADD HL,rr - 00pp1001, P folded @4 (ADC/SBC HL,rr are Z80: z80.tab).
+.INSTR add hl,rr 09 /f=2:2@4 CLASS=i8080
+
+; INC/DEC rr (16-bit) - 00pp0011/00pp1011, P folded @4.
+.INSTR inc rr 03 /f=1:2@4 CLASS=i8080
+.INSTR dec rr 0B /f=1:2@4 CLASS=i8080
+
+; Accumulator special ops / rotates - all fully fixed, no operands
+; (NEG is Z80: z80.tab).
+.INSTR daa  "" 27 CLASS=i8080
+.INSTR cpl  "" 2F CLASS=i8080
+.INSTR ccf  "" 3F CLASS=i8080
+.INSTR scf  "" 37 CLASS=i8080
+.INSTR rlca "" 07 CLASS=i8080
+.INSTR rla  "" 17 CLASS=i8080
+.INSTR rrca "" 0F CLASS=i8080
+.INSTR rra  "" 1F CLASS=i8080
+
+; JP nn / JP cc,nn - C3 (unconditional) / 11ccc010 (8 real conditions,
+; own mnemonic per condition - same reasoning `jrz`/`jrnz` already
+; established: a real "condition operand" would need its own operand
+; kind, and "C" collides with the real C register's own name).
+.INSTR jp addr16 C3 iw CLASS=i8080
+.INSTR jpnz addr16 C2 iw CLASS=i8080
+; DEC B and JP NZ,nn as one instruction, for the code generator: a counted
+; loop whose jump the Z80 assembles as DJNZ when the label is within reach
+; (the flags are those of DEC B, or untouched: the generator writes it
+; only where they are dead).
+.INSTR djpnz addr16 05 C2 iw CLASS=i8080
+.INSTR jpz  addr16 CA iw CLASS=i8080
+.INSTR jpnc addr16 D2 iw CLASS=i8080
+.INSTR jpc  addr16 DA iw CLASS=i8080
+.INSTR jppo addr16 E2 iw CLASS=i8080
+.INSTR jppe addr16 EA iw CLASS=i8080
+.INSTR jpp  addr16 F2 iw CLASS=i8080
+.INSTR jpm  addr16 FA iw CLASS=i8080
+.INSTR jphl "" E9 CLASS=i8080
+
+; CALL cc,nn - 11ccc100, own mnemonic per condition (unconditional
+; `call` already existed before this session's expansion).
+.INSTR callnz addr16 C4 iw CLASS=i8080
+.INSTR callz  addr16 CC iw CLASS=i8080
+.INSTR callnc addr16 D4 iw CLASS=i8080
+.INSTR callc  addr16 DC iw CLASS=i8080
+.INSTR callpo addr16 E4 iw CLASS=i8080
+.INSTR callpe addr16 EC iw CLASS=i8080
+.INSTR callp  addr16 F4 iw CLASS=i8080
+.INSTR callm  addr16 FC iw CLASS=i8080
+
+; RET cc - 11ccc000, own mnemonic per condition (unconditional `ret`
+; already existed).
+.INSTR retnz "" C0 CLASS=i8080
+.INSTR retz  "" C8 CLASS=i8080
+.INSTR retnc "" D0 CLASS=i8080
+.INSTR retc  "" D8 CLASS=i8080
+.INSTR retpo "" E0 CLASS=i8080
+.INSTR retpe "" E8 CLASS=i8080
+.INSTR retp  "" F0 CLASS=i8080
+.INSTR retm  "" F8 CLASS=i8080
+
+; RST - the other 7 real vectors (RST 0 already existed, this
+; session's own original trigger - CP/M's warm-boot vector).
+.INSTR rst8  "" CF CLASS=i8080
+.INSTR rst16 "" D7 CLASS=i8080
+.INSTR rst24 "" DF CLASS=i8080
+.INSTR rst32 "" E7 CLASS=i8080
+.INSTR rst40 "" EF CLASS=i8080
+.INSTR rst48 "" F7 CLASS=i8080
+.INSTR rst56 "" FF CLASS=i8080
+
+; CPU control - all fixed (interrupt modes are Z80: z80.tab).
+.INSTR nop  "" 00 CLASS=i8080
+.INSTR halt "" 76 CLASS=i8080
+.INSTR di   "" F3 CLASS=i8080
+.INSTR ei   "" FB CLASS=i8080
+
+; IN A,(n) (DB+ib) / OUT (n),A (D3+ib) - the 8080's only port I/O; the
+; IN r,(C)/OUT (C),r forms are Z80 (z80.tab).
+.INSTR ina imm8 DB ib CLASS=i8080
+.INSTR outa imm8 D3 ib CLASS=i8080
+
+; ---- the Zilog syntax of the same instructions ----
+; Every instruction above in the spelling of the Zilog manual, which
+; hand-written Z80 code uses (`jp nz,x`, `ld a,(nn)`, `out (n),a`,
+; `add a,b`). The table's own spellings stay: the code generator writes
+; them. A condition, like `(bc)`, `(sp)` or a number, is a literal
+; operand (alef-as/encode.c): it means itself only in the records that
+; name it, so `p`, `m`, `z`... stay ordinary symbol names elsewhere.
+; The condition `c` is the register C written in the same place.
+
+; JP cc,nn - 11ccc010
+.INSTR jp nz,addr16 C2 iw CLASS=i8080
+.INSTR jp z,addr16  CA iw CLASS=i8080
+.INSTR jp nc,addr16 D2 iw CLASS=i8080
+.INSTR jp c,addr16  DA iw CLASS=i8080
+.INSTR jp po,addr16 E2 iw CLASS=i8080
+.INSTR jp pe,addr16 EA iw CLASS=i8080
+.INSTR jp p,addr16  F2 iw CLASS=i8080
+.INSTR jp m,addr16  FA iw CLASS=i8080
+.INSTR jp (hl) E9 CLASS=i8080
+
+; CALL cc,nn - 11ccc100
+.INSTR call nz,addr16 C4 iw CLASS=i8080
+.INSTR call z,addr16  CC iw CLASS=i8080
+.INSTR call nc,addr16 D4 iw CLASS=i8080
+.INSTR call c,addr16  DC iw CLASS=i8080
+.INSTR call po,addr16 E4 iw CLASS=i8080
+.INSTR call pe,addr16 EC iw CLASS=i8080
+.INSTR call p,addr16  F4 iw CLASS=i8080
+.INSTR call m,addr16  FC iw CLASS=i8080
+
+; RET cc - 11ccc000
+.INSTR ret nz C0 CLASS=i8080
+.INSTR ret z  C8 CLASS=i8080
+.INSTR ret nc D0 CLASS=i8080
+.INSTR ret c  D8 CLASS=i8080
+.INSTR ret po E0 CLASS=i8080
+.INSTR ret pe E8 CLASS=i8080
+.INSTR ret p  F0 CLASS=i8080
+.INSTR ret m  F8 CLASS=i8080
+
+; RST p - 11ttt111, p = 8t
+.INSTR rst 0    C7 CLASS=i8080
+.INSTR rst 8    CF CLASS=i8080
+.INSTR rst 0x10 D7 CLASS=i8080
+.INSTR rst 0x18 DF CLASS=i8080
+.INSTR rst 0x20 E7 CLASS=i8080
+.INSTR rst 0x28 EF CLASS=i8080
+.INSTR rst 0x30 F7 CLASS=i8080
+.INSTR rst 0x38 FF CLASS=i8080
+
+; ALU A,r / A,n with the accumulator written
+.INSTR add a,r8 80 /f=2:3@0 CLASS=i8080
+.INSTR adc a,r8 88 /f=2:3@0 CLASS=i8080
+.INSTR sub a,r8 90 /f=2:3@0 CLASS=i8080
+.INSTR sbc a,r8 98 /f=2:3@0 CLASS=i8080
+.INSTR and a,r8 A0 /f=2:3@0 CLASS=i8080
+.INSTR xor a,r8 A8 /f=2:3@0 CLASS=i8080
+.INSTR or  a,r8 B0 /f=2:3@0 CLASS=i8080
+.INSTR cp  a,r8 B8 /f=2:3@0 CLASS=i8080
+.INSTR add a,imm8 C6 ib CLASS=i8080
+.INSTR adc a,imm8 CE ib CLASS=i8080
+.INSTR sub a,imm8 D6 ib CLASS=i8080
+.INSTR sbc a,imm8 DE ib CLASS=i8080
+.INSTR and a,imm8 E6 ib CLASS=i8080
+.INSTR xor a,imm8 EE ib CLASS=i8080
+.INSTR or  a,imm8 F6 ib CLASS=i8080
+.INSTR cp  a,imm8 FE ib CLASS=i8080
+
+; LD A,(BC)/(DE), LD (BC)/(DE),A
+.INSTR ld a,(bc) 0A CLASS=i8080
+.INSTR ld a,(de) 1A CLASS=i8080
+.INSTR ld (bc),a 02 CLASS=i8080
+.INSTR ld (de),a 12 CLASS=i8080
+
+; LD A,(nn) / LD (nn),A / LD (nn),HL - `(nn)` a symbol, a symbol plus
+; a constant, or an absolute address
+.INSTR ld a,ripmem  3A iw=2 CLASS=i8080
+.INSTR ld ripmem,a  32 iw=1 CLASS=i8080
+.INSTR ld ripmem,hl 22 iw=1 CLASS=i8080
+
+; EX (SP),HL
+.INSTR ex (sp),hl E3 CLASS=i8080
+
+; IN A,(n) / OUT (n),A
+.INSTR in a,port  DB ib=2 CLASS=i8080
+.INSTR out port,a D3 ib=1 CLASS=i8080

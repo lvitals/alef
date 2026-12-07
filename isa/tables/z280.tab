@@ -1,0 +1,113 @@
+; z280.tab - Zilog Z280: the Z80 (z80.tab) plus its arithmetic and
+; addressing extensions. The Z280
+; documents the index-register byte forms (its RX mode, class z80ix8);
+; the rest of the undocumented Z80 is left out (CB 30 is TSET).
+
+.ARCH z280
+.INCLUDE z80.tab
+
+; DE:HL as one 32-bit operand: the dividend of the Z280's DIVW/DIVUW
+; (Zilog spells it `DEHL`).  Only ever matched by name; `enc` unused.
+.REG dehl DEHL32 0 4
+; PC is nameable only as the base of the Z280's relative addressing mode.
+.REG pc PC16 0 2
+
+.CLASS z280=0x20
+
+.CPU z280 classes=i8080,z80,z80ix8,z280
+
+; ---- Zilog Z280 ----
+; Multiply and divide, register/(HL) forms (bytes cross-checked against
+; n80):
+;   MULT/MULTU A,r      ED C0/C1+8r   HL = A * r
+;   MULTW/MULTUW HL,rr  ED C2/C3+16rr DE:HL = HL * rr
+;   DIV/DIVU HL,r       ED C4/C5+8r   A = HL / r, L = HL % r
+;   DIVW/DIVUW DEHL,rr  ED CA/CB+16rr HL = DE:HL / rr, DE = DE:HL % rr
+.INSTR mult   a,r8     ED C0 /f=2:3@3 CLASS=z280
+.INSTR multu  a,r8     ED C1 /f=2:3@3 CLASS=z280
+.INSTR multw  hl,rr    ED C2 /f=2:2@4 CLASS=z280
+.INSTR multuw hl,rr    ED C3 /f=2:2@4 CLASS=z280
+; DIV/DIVU have no (HL) form (their modes are R, RX, IM, DA, X, SX, RA,
+; SR, BX - no IR), so r8n.
+.INSTR div    hl,r8n   ED C4 /f=2:3@3 CLASS=z280
+.INSTR divu   hl,r8n   ED C5 /f=2:3@3 CLASS=z280
+.INSTR divw   dehl,rr  ED CA /f=2:2@4 CLASS=z280
+.INSTR divuw  dehl,rr  ED CB /f=2:2@4 CLASS=z280
+
+; ---- the rest of the Z280's documented additions over the Z80 ----
+; (bytes cross-checked against n80 where it assembles them - make
+; test-cpu-z280.) In the Z280's scheme an FD ED
+; prefix gives the immediate form and DD ED the direct (nn) form of an
+; ED instruction, through its rr slot (SP for FD, DE for DD).
+;
+; 8-bit LD extended addressing modes, from the Zilog Z280 Technical
+; Manual, appendix C.  dd/dddd are little-endian 16-bit displacements;
+; inherited Z80 (IX+d)/(IY+d) records remain the preferred short form.
+; Load into A.
+.INSTR ld a,spmem    DD 78 iw=2 CLASS=z280
+.INSTR ld a,pcmem    FD 78 iw=2 CLASS=z280
+.INSTR ld a,hlmem16  FD 7B iw=2 CLASS=z280
+.INSTR ld a,ixmem16  FD 79 iw=2 CLASS=z280
+.INSTR ld a,iymem16  FD 7A iw=2 CLASS=z280
+.INSTR ld a,hlixmem  DD 79 CLASS=z280
+.INSTR ld a,hliymem  DD 7A CLASS=z280
+.INSTR ld a,ixiymem  DD 7B CLASS=z280
+; Store A.
+.INSTR ld spmem,a    ED 03 iw=1 CLASS=z280
+.INSTR ld pcmem,a    ED 23 iw=1 CLASS=z280
+.INSTR ld hlmem16,a  ED 3B iw=1 CLASS=z280
+.INSTR ld ixmem16,a  ED 2B iw=1 CLASS=z280
+.INSTR ld iymem16,a  ED 33 iw=1 CLASS=z280
+.INSTR ld hlixmem,a  ED 0B CLASS=z280
+.INSTR ld hliymem,a  ED 13 CLASS=z280
+.INSTR ld ixiymem,a  ED 1B CLASS=z280
+; Store an immediate byte.
+.INSTR ld spmem,imm8    DD 06 iw=1 ib=2 CLASS=z280
+.INSTR ld pcmem,imm8    FD 06 iw=1 ib=2 CLASS=z280
+.INSTR ld hlmem16,imm8  FD 1E iw=1 ib=2 CLASS=z280
+.INSTR ld ixmem16,imm8  FD 0E iw=1 ib=2 CLASS=z280
+.INSTR ld iymem16,imm8  FD 16 iw=1 ib=2 CLASS=z280
+.INSTR ld hlixmem,imm8  DD 0E ib=2 CLASS=z280
+.INSTR ld hliymem,imm8  DD 16 ib=2 CLASS=z280
+.INSTR ld ixiymem,imm8  DD 1E ib=2 CLASS=z280
+.INSTR ld ripmem,imm8   DD 3E iw=1 ib=2 CLASS=z280
+
+; EXTS A: HL = A extended by sign; EXTS HL: DE:HL = HL extended by sign.
+.INSTR exts a  ED 64 CLASS=z280
+.INSTR exts hl ED 6C CLASS=z280
+; NEG HL: HL = -HL.
+.INSTR neg hl ED 4C CLASS=z280
+
+; 16-bit add, subtract, compare: HL op rr / nn / (nn).
+.INSTR addw hl,rr     ED C6 /f=2:2@4 CLASS=z280
+.INSTR subw hl,rr     ED CE /f=2:2@4 CLASS=z280
+.INSTR cpw  hl,rr     ED C7 /f=2:2@4 CLASS=z280
+.INSTR addw hl,ripmem DD ED D6 iw CLASS=z280
+.INSTR subw hl,ripmem DD ED DE iw CLASS=z280
+.INSTR cpw  hl,ripmem DD ED D7 iw CLASS=z280
+.INSTR addw hl,imm16  FD ED F6 iw CLASS=z280
+.INSTR subw hl,imm16  FD ED FE iw CLASS=z280
+.INSTR cpw  hl,imm16  FD ED F7 iw CLASS=z280
+
+; LDW: 16-bit loads through (HL), and HL through (SP+dd) - the stack
+; relative mode, a 16-bit displacement.
+.INSTR ldw rr,(hl)     ED 06 /f=1:2@4 CLASS=z280
+.INSTR ldw (hl),rr     ED 0E /f=2:2@4 CLASS=z280
+.INSTR ldw (hl),imm16  DD 01 iw CLASS=z280
+.INSTR ldw hl,spmem    ED 04 iw=2 CLASS=z280
+.INSTR ldw spmem,hl    ED 05 iw=1 CLASS=z280
+
+; LDA: HL = the address an operand names, no memory access.
+.INSTR lda hl,spmem ED 02 iw=2 CLASS=z280
+.INSTR lda hl,ixmem16 ED 2A iw=2 CLASS=z280
+
+; INCW/DECW rr: the Z280's spelling of INC/DEC rr (same bytes).
+.INSTR incw rr 03 /f=1:2@4 CLASS=z280
+.INSTR decw rr 0B /f=1:2@4 CLASS=z280
+
+; The immediate (IM) forms of the 16-bit multiply and divide: FD ED and
+; the SP slot of the rr field, as for ADDW/SUBW/CPW (cross-checked with n80).
+.INSTR multw  hl,imm16   FD ED F2 iw CLASS=z280
+.INSTR multuw hl,imm16   FD ED F3 iw CLASS=z280
+.INSTR divw   dehl,imm16 FD ED FA iw CLASS=z280
+.INSTR divuw  dehl,imm16 FD ED FB iw CLASS=z280

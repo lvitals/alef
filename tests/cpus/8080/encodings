@@ -1,0 +1,51 @@
+# Intel 8080 (Intel 8080 Assembly Language Programming Manual), written
+# in this project's Z80 spelling; n80 checks it in Intel syntax (.8080).
+# instruction | the same for n80 (- when n80 lacks it) | bytes
+ld a,b         | mov a,b      | 78
+ld a,(hl)      | mov a,m      | 7e
+ld (hl),5      | mvi m,5      | 3605
+ld hl,0x1234   | lxi h,1234h  | 213412
+lda 0x1234     | lda 1234h    | 3a3412
+sthl 0x1234    | shld 1234h   | 223412
+ldabc          | ldax b       | 0a
+stade          | stax d       | 12
+add 5          | adi 5        | c605
+adc b          | adc b        | 88
+sub (hl)       | sub m        | 96
+and b          | ana b        | a0
+cp 7           | cpi 7        | fe07
+inc bc         | inx b        | 03
+dec (hl)       | dcr m        | 35
+add hl,de      | dad d        | 19
+push af        | push psw     | f5
+pop bc         | pop b        | c1
+ex de,hl       | xchg         | eb
+exsphl         | xthl         | e3
+ld sp,hl       | sphl         | f9
+jphl           | pchl         | e9
+rst8           | rst 1        | cf
+rlca           | rlc          | 07
+rla            | ral          | 17
+daa            | daa          | 27
+ccf            | cmc          | 3f
+cpl            | cma          | 2f
+halt           | hlt          | 76
+di             | di           | f3
+ina 0x10       | -            | db10
+outa 0x10      | -            | d310
+# The Zilog syntax (isa/tables/8080.tab, its last section)
+jp nz,x        | jnz 103h     | c20301
+djpnz x        | -            | 05c20401
+jp po,x        | jpo 103h     | e20301
+call m,x       | cm 103h      | fc0301
+ret z          | rz           | c8
+jp (hl)        | pchl         | e9
+ld a,(x)       | lda 103h     | 3a0301
+ld (x),hl      | shld 103h    | 220301
+ld a,(bc)      | ldax b       | 0a
+ex (sp),hl     | xthl         | e3
+in a,(0x10)    | -            | db10
+out (0x10),a   | -            | d310
+add a,b        | add b        | 80
+cp a,7         | cpi 7        | fe07
+rst 0x10       | rst 2        | d7

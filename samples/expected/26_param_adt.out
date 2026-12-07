@@ -1,0 +1,9 @@
+peek 16, depth 4
+moved 1
+pop 16
+pop 9
+pop 4
+pop 100
+float 7.5
+string seven
+int 7

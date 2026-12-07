@@ -1,0 +1,84 @@
+# Zilog Z80, documented and undocumented.
+# instruction | the same for n80 (- when n80 lacks it) | bytes
+jr x           | jr $+2        | 1800
+djnz x         | djnz $+2      | 1000
+djpnz x        | -             | 1000
+jrnz x         | jr nz,$+2     | 2000
+exaf           | ex af,af'     | 08
+exx            | exx           | d9
+ldir           | ldir          | edb0
+cpdr           | cpdr          | edb9
+neg            | neg           | ed44
+im1            | im 1          | ed56
+reti           | reti          | ed4d
+ldai           | ld a,i        | ed57
+rld            | rld           | ed6f
+adc hl,de      | adc hl,de     | ed5a
+sbc hl,bc      | sbc hl,bc     | ed42
+ld 0x1234,de   | ld (1234h),de | ed533412
+in b,c         | in b,(c)      | ed40
+out c,a        | out (c),a     | ed79
+bit 3,(hl)     | bit 3,(hl)    | cb5e
+srl a          | srl a         | cb3f
+ld ix,0x1234   | ld ix,1234h   | dd213412
+ld a,(ix+5)    | ld a,(ix+5)   | dd7e05
+ld (iy-2),7    | ld (iy-2),7   | fd36fe07
+set 7,(iy-1)   | set 7,(iy-1)  | fdcbfffe
+add ix,sp      | add ix,sp     | dd39
+ld ixh,5       | ld ixh,5      | dd2605
+add iyl        | add a,iyl     | fd85
+sll b          | sll b         | cb30
+in0            | in (c)        | ed70
+rlc (ix+1),b   | -             | ddcb0100
+# The Zilog syntax (isa/tables/8080.tab and z80.tab, their last section)
+jp nz,x        | jr nz,$+2     | 2000
+jp c,x         | jr c,$+2      | 3800
+jp pe,x        | jp pe,103h    | ea0301
+jp m,x         | jp m,103h     | fa0301
+call z,x       | call z,103h   | cc0301
+call po,x      | call po,103h  | e40301
+ret nc         | ret nc        | d0
+ret p          | ret p         | f0
+jr nz,x        | jr nz,$+2     | 2000
+jr c,x         | jr c,$+2      | 3800
+jp (hl)        | jp (hl)       | e9
+jp (ix)        | jp (ix)       | dde9
+jp (iy)        | jp (iy)       | fde9
+ld a,(x)       | ld a,(103h)   | 3a0301
+ld (x),a       | ld (103h),a   | 320301
+ld (x),hl      | ld (103h),hl  | 220301
+ld (x+2),de    | ld (106h),de  | ed530601
+ld (x),ix      | ld (104h),ix  | dd220401
+ld hl,(x-1)    | ld hl,(102h)  | 2a0201
+ld (0x1234),a  | ld (1234h),a  | 323412
+ld a,(0FFh)    | ld a,(0ffh)   | 3aff00
+ld a,(bc)      | ld a,(bc)     | 0a
+ld (de),a      | ld (de),a     | 12
+out (0x98),a   | out (98h),a   | d398
+in a,(0x99)    | in a,(99h)    | db99
+out (c),e      | out (c),e     | ed59
+in h,(c)       | in h,(c)      | ed60
+ex af,af'      | ex af,af'     | 08
+ex af,af       | ex af,af'     | 08
+ex (sp),hl     | ex (sp),hl    | e3
+ex (sp),ix     | ex (sp),ix    | dde3
+ld a,i         | ld a,i        | ed57
+ld r,a         | ld r,a        | ed4f
+im 2           | im 2          | ed5e
+rst 0x38       | rst 38h       | ff
+rst 8          | rst 8         | cf
+add a,b        | add a,b       | 80
+adc a,(hl)     | adc a,(hl)    | 8e
+sub a,5        | sub 5         | d605
+sbc a,(ix+3)   | sbc a,(ix+3)  | dd9e03
+and a,0x0f     | and 0fh       | e60f
+cp a,iyl       | cp iyl        | fdbd
+LD A,B         | ld a,b        | 78
+Ld HL,0x8000   | ld hl,8000h   | 210080
+JR NZ,x        | jr nz,$+2     | 2000
+ld a,0x8F&~1   | ld a,8eh      | 3e8e
+ld a,(1+2)*3   | ld a,9        | 3e09
+ld a,'A'       | ld a,41h      | 3e41
+ld hl,x+3      | ld hl,106h    | 210601
+ld (ix+2+3),a  | ld (ix+5),a   | dd7705
+ld a,0b101    | ld a,5        | 3e05

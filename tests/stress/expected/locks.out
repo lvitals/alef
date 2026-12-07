@@ -1,0 +1,1 @@
+qlock 24000 lock 24000 ref 0 rw 12000 torn 0 canlock>0 1

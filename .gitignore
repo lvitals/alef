@@ -1,0 +1,9 @@
+/build/
+*.o
+*.a
+*.gcov
+*.gcda
+*.gcno
+
+# Host-side CP/M file produced by tests/z80c/cpm-files.c.
+/ALEFFILE.TMP

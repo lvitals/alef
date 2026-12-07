@@ -1,0 +1,7 @@
+# Classic flat Z80 address space: one region, code|data packed from 0.
+# Same as --org=0 without a script.
+MEMORY
+{
+	RAM 0x0000 64K
+}
+STACK TOP

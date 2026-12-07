@@ -1,0 +1,28 @@
+# Concurrent Alef programs run under CP/M on every processor of the Z80
+# family (tools/testrun/run_z80_native_tests.c): `<dir>/<name>` is
+# tests/<dir>/<name>.l or samples/<name>.l; `!cpu` leaves a processor
+# out. Output lines compare in any order.
+conc/alt_fallthrough
+conc/alt_send
+conc/chan_types
+conc/complex_chan
+conc/guard
+conc/par
+conc/proc_aggr
+conc/proc_args
+conc/proc_bigaggr
+conc/stack_poly
+conc/zerox
+samples/08_proc_chan
+samples/09_alt
+samples/10_task
+samples/13_buffered_chan
+samples/15_par
+samples/16_guarded_block
+samples/17_locks
+samples/19_alloc
+samples/21_become
+conc/usleep_order
+samples/24_chan_misc
+samples/27_variant_chan
+conc/preempt

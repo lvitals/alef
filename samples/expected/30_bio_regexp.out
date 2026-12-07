@@ -1,0 +1,7 @@
+1: ken has uid 1 [ken]
+2: rob has uid 2 [rob]
+3: no match: garbage line
+4: dmr has uid 3 [dmr]
+read 4 lines, offset 58
+bad pattern: unmatched left paren
+via Biobuf on fd 1

@@ -1,0 +1,42 @@
+; z180.tab - Zilog Z180 (Hitachi HD64180): the Z80 (z80.tab) plus the
+; Z180's on-chip I/O and multiply instructions. Undocumented Z80 forms
+; are left out: the Z180 traps on them (class z80u, z80ix8).
+;
+; Port operands follow 8080.tab's `ina`/`outa`: the port number is
+; written bare (`in0 b,0x10` is IN0 B,(10h)), since `(n)` is this
+; DSL's dereference of a symbol.
+
+.ARCH z180
+.INCLUDE z80.tab
+
+.CLASS z180=0x40
+
+.CPU z180 classes=i8080,z80,z180
+
+; IN0 r,(n) / OUT0 (n),r - ED,00rrr000 n / ED,00rrr001 n, port page 0.
+; IN0 (n) (ED 30 n) reads the port only to set the flags.
+.INSTR in0  r8n,imm8 ED 00 /f=1:3@3 ib=2 CLASS=z180
+.INSTR in0  imm8     ED 30 ib            CLASS=z180
+.INSTR out0 imm8,r8n ED 01 /f=2:3@3 ib=1 CLASS=z180
+
+; TST r / TST (HL) / TST n - A AND operand, flags only (ED,00rrr100).
+.INSTR tst r8   ED 04 /f=1:3@3 CLASS=z180
+.INSTR tst imm8 ED 64 ib       CLASS=z180
+
+; MLT rr - rr = high(rr) * low(rr), unsigned 8x8 (ED,01rr1100).
+.INSTR mlt rr ED 4C /f=1:2@4 CLASS=z180
+
+; TSTIO n - (C) AND n, flags only; SLP - sleep.
+.INSTR tstio imm8 ED 74 ib CLASS=z180
+.INSTR slp   ""   ED 76    CLASS=z180
+
+; Block output to port (C), C counting with HL: OTIM/OTDM and the
+; repeating OTIMR/OTDMR.
+.INSTR otim  "" ED 83 CLASS=z180
+.INSTR otdm  "" ED 8B CLASS=z180
+.INSTR otimr "" ED 93 CLASS=z180
+.INSTR otdmr "" ED 9B CLASS=z180
+
+; IN0 r,(n) / OUT0 (n),r in the Zilog syntax (8080.tab's note)
+.INSTR in0  r8n,port ED 00 /f=1:3@3 ib=2 CLASS=z180
+.INSTR out0 port,r8n ED 01 /f=2:3@3 ib=1 CLASS=z180

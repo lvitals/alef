@@ -1,0 +1,96 @@
+; ez80.tab - Zilog eZ80 in Z80 mode (ADL=0: 16-bit addresses, the same
+; ABI as the Z80): the Z180 (z180.tab) plus the eZ80's own instructions.
+; The eZ80 documents IXH/IXL/IYH/IYL (class z80ix8); the rest of the
+; undocumented Z80 (z80u) it traps on. ADL mode (24-bit addresses, the
+; .LIL/.SIS suffixes, LD MB,A) is not modelled.
+;
+; LD I,HL / LD HL,I / LD A,MB get their own mnemonics, like 8080.tab's
+; `ldai`: declaring `i` or `mb` as registers would take those names
+; away from user symbols for every cpu of the family.
+
+.ARCH ez80
+.INCLUDE z180.tab
+
+.CLASS ez80=0x80
+
+.CPU ez80 classes=i8080,z80,z80ix8,z180,ez80
+
+; LD rr,(HL) / LD (HL),rr - 16-bit load/store through HL (ED,00rr0111 /
+; ED,00rr1111 for BC DE HL; IX and IY have their own bytes).
+.INSTR ld bc,(hl) ED 07 CLASS=ez80
+.INSTR ld de,(hl) ED 17 CLASS=ez80
+.INSTR ld hl,(hl) ED 27 CLASS=ez80
+.INSTR ld ix,(hl) ED 37 CLASS=ez80
+.INSTR ld iy,(hl) ED 31 CLASS=ez80
+.INSTR ld (hl),bc ED 0F CLASS=ez80
+.INSTR ld (hl),de ED 1F CLASS=ez80
+.INSTR ld (hl),hl ED 2F CLASS=ez80
+.INSTR ld (hl),ix ED 3F CLASS=ez80
+.INSTR ld (hl),iy ED 3E CLASS=ez80
+
+; LD rr,(IX+d) / LD (IX+d),rr and the IY forms - the displacement comes
+; after the opcode, as in every (IX+d) form.
+.INSTR ld bc,ixmem DD 07 ib=2 CLASS=ez80
+.INSTR ld de,ixmem DD 17 ib=2 CLASS=ez80
+.INSTR ld hl,ixmem DD 27 ib=2 CLASS=ez80
+.INSTR ld ix,ixmem DD 37 ib=2 CLASS=ez80
+.INSTR ld iy,ixmem DD 31 ib=2 CLASS=ez80
+.INSTR ld bc,iymem FD 07 ib=2 CLASS=ez80
+.INSTR ld de,iymem FD 17 ib=2 CLASS=ez80
+.INSTR ld hl,iymem FD 27 ib=2 CLASS=ez80
+.INSTR ld ix,iymem FD 31 ib=2 CLASS=ez80
+.INSTR ld iy,iymem FD 37 ib=2 CLASS=ez80
+.INSTR ld ixmem,bc DD 0F ib=1 CLASS=ez80
+.INSTR ld ixmem,de DD 1F ib=1 CLASS=ez80
+.INSTR ld ixmem,hl DD 2F ib=1 CLASS=ez80
+.INSTR ld ixmem,ix DD 3F ib=1 CLASS=ez80
+.INSTR ld ixmem,iy DD 3E ib=1 CLASS=ez80
+.INSTR ld iymem,bc FD 0F ib=1 CLASS=ez80
+.INSTR ld iymem,de FD 1F ib=1 CLASS=ez80
+.INSTR ld iymem,hl FD 2F ib=1 CLASS=ez80
+.INSTR ld iymem,ix FD 3E ib=1 CLASS=ez80
+.INSTR ld iymem,iy FD 3F ib=1 CLASS=ez80
+
+; LEA rr,IX+d / LEA rr,IY+d - rr = index + d, no memory access;
+; PEA IX+d / PEA IY+d - push index + d. `ixoff` is `ix+d` written
+; without parentheses (the address, not a memory reference).
+.INSTR lea bc,ixoff ED 02 ib=2 CLASS=ez80
+.INSTR lea de,ixoff ED 12 ib=2 CLASS=ez80
+.INSTR lea hl,ixoff ED 22 ib=2 CLASS=ez80
+.INSTR lea ix,ixoff ED 32 ib=2 CLASS=ez80
+.INSTR lea iy,ixoff ED 55 ib=2 CLASS=ez80
+.INSTR lea bc,iyoff ED 03 ib=2 CLASS=ez80
+.INSTR lea de,iyoff ED 13 ib=2 CLASS=ez80
+.INSTR lea hl,iyoff ED 23 ib=2 CLASS=ez80
+.INSTR lea ix,iyoff ED 54 ib=2 CLASS=ez80
+.INSTR lea iy,iyoff ED 33 ib=2 CLASS=ez80
+.INSTR pea ixoff    ED 65 ib   CLASS=ez80
+.INSTR pea iyoff    ED 66 ib   CLASS=ez80
+
+; LD I,HL / LD HL,I (I is 16 bits; LD HL,I sets S and Z, resets H and
+; N), and the mixed-memory-mode flag (STMIX/RSMIX). Note: on the eZ80 the
+; bytes 40, 49, 52, 5B are the memory-mode suffixes .SIS/.LIS/.SIL/.LIL,
+; not the Z80's LD B,B / LD C,C / LD D,D / LD E,E - never write those.
+.INSTR ldihl "" ED C7 CLASS=ez80
+.INSTR ldhli "" ED D7 CLASS=ez80
+; LD A,MB / LD MB,A: MBASE is the upper address byte of ADL mode; in Z80
+; mode both are two-cycle NOPs, kept for code shared with ADL.
+.INSTR ldamb "" ED 6E CLASS=ez80
+.INSTR ldmba "" ED 6D CLASS=ez80
+.INSTR stmix "" ED 7D CLASS=ez80
+.INSTR rsmix "" ED 7E CLASS=ez80
+
+; Block I/O: INI2/IND2/OUTI2/OUTD2 step C with HL (and the repeating
+; R forms); INIRX/INDRX/OTIRX/OTDRX use port DE and count BC.
+.INSTR ini2  "" ED 84 CLASS=ez80
+.INSTR ind2  "" ED 8C CLASS=ez80
+.INSTR ini2r "" ED 94 CLASS=ez80
+.INSTR ind2r "" ED 9C CLASS=ez80
+.INSTR outi2 "" ED A4 CLASS=ez80
+.INSTR outd2 "" ED AC CLASS=ez80
+.INSTR oti2r "" ED B4 CLASS=ez80
+.INSTR otd2r "" ED BC CLASS=ez80
+.INSTR inirx "" ED C2 CLASS=ez80
+.INSTR otirx "" ED C3 CLASS=ez80
+.INSTR indrx "" ED CA CLASS=ez80
+.INSTR otdrx "" ED CB CLASS=ez80

@@ -1,0 +1,10 @@
+ch[0]: 0 2
+ch[1]: 1 3
+a == b: 1
+a != b: 1
+*pc == a: 1
+sizeof(chan) == sizeof a: 1
+reply on a: 100
+reply on b: 200
+vec: 0 1 4 9
+x = 42

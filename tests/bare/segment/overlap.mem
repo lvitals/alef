@@ -1,0 +1,11 @@
+# RAW over the program: refused
+MEMORY
+{
+	ROM 0x0000 0x100
+	RAM 0x8000 0x100
+}
+LOAD ROM
+FILL 0xFF
+IMAGE 0x200
+SEGMENT 0x100 0x9000 0x80 seg.o
+RAW 0x2 tests/bare/segment/raw.bin

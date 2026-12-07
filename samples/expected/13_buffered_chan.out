@@ -1,0 +1,6 @@
+can-send once full: 0
+recv 0
+recv 1
+recv 2
+recv 3
+can-recv once empty: 0

@@ -1,0 +1,6 @@
+counter = 4000 (want 4000)
+entries = 4000
+worker 0 appended 1000
+worker 1 appended 1000
+worker 2 appended 1000
+worker 3 appended 1000

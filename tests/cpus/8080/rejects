@@ -1,0 +1,17 @@
+# instructions this processor does not have
+djnz x
+jr x
+exx
+ldir
+sbc hl,de
+push ix
+srl a
+tst b
+ex af,af
+exaf
+neg
+bit 0,a
+inc (ix+1)
+in b,c
+im1
+ldai

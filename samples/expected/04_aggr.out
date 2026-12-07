@@ -1,0 +1,3 @@
+p = (1,2)
+eqpt(c, p) = 1
+line length^2 = 25

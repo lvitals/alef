@@ -1,0 +1,3 @@
+counter 80000 ref 80000 shared 80
+qcounter 15 canlock 1
+dec 79999

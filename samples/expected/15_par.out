@@ -1,0 +1,5 @@
+lo=1275 hi=3775 total=5050
+display block 0
+display block N
+display block N
+done

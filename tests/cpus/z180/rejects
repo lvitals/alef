@@ -1,0 +1,7 @@
+# instructions this processor does not have
+sll a
+ld ixh,5
+lea bc,ix+5
+mulub a,b
+mult a,b
+rlc (ix+1),b

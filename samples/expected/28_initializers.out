@@ -1,0 +1,15 @@
+answer=42 ratio=0.25 greeting=hello
+primes (6): 2 3 5 7 11 13
+origin=(0,0)
+box=(1,2)-(30,40)
+pts[0]=(1,1)
+pts[1]=(2,4)
+pts[2]=(0,0)
+ctr.n=15
+grid[1][2]=6
+upper: ABC, upper['z']=0
+ints: 255 255 255 65 10 92 0
+floats: 1000 150 0.25 5 0.03
+escapes: [tab	] [quote"] [apostrophe'] [backslash\]
+sizeof "abc" = 4
+rune string: 61 f1 20ac (añ€), sizeof = 8

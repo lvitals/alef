@@ -1,0 +1,30 @@
+# instruction | the same for n80 (- when n80 lacks it or gets it wrong) | bytes
+mlt de | mlt de | ed5c
+ld ixh,5 | ld ixh,5 | dd2605
+ld bc,(hl) | - | ed07
+ld iy,(hl) | - | ed31
+ld (hl),ix | - | ed3f
+ld (hl),iy | - | ed3e
+ld bc,(ix+5) | - | dd0705
+ld iy,(ix+5) | - | dd3105
+ld ix,(iy+5) | - | fd3105
+ld (ix-2),hl | - | dd2ffe
+ld (iy+5),iy | - | fd3f05
+lea bc,ix+5 | lea bc,(ix+5) | ed0205
+lea hl,ix-3 | lea hl,(ix-3) | ed22fd
+lea de,iy+5 | lea de,(iy+5) | ed1305
+lea ix,ix+5 | lea ix,(ix+5) | ed3205
+lea iy,ix+5 | - | ed5505
+lea ix,iy+5 | - | ed5405
+lea iy,iy+5 | lea iy,(iy+5) | ed3305
+pea ix+5 | pea (ix+5) | ed6505
+pea iy-1 | pea (iy-1) | ed66ff
+ldihl | - | edc7
+ldhli | - | edd7
+ldamb | - | ed6e
+stmix | stmix | ed7d
+ini2 | ini2 | ed84
+otd2r | otd2r | edbc
+inirx | - | edc2
+otdrx | - | edcb
+ldmba | - | ed6d

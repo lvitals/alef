@@ -1,0 +1,9 @@
+# Example ROM + RAM split (ISA-agnostic MEMORY syntax).
+# .text → ROM @ 0x0000; .data/.bss → RAM @ 0x8000.
+# Boards reuse this pattern; they do not fork arch/z80/.
+MEMORY
+{
+	ROM  0x0000  32K
+	RAM  0x8000  32K
+}
+STACK TOP

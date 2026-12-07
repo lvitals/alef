@@ -1,0 +1,17 @@
+# instruction | the same for n80 (- when n80 lacks it or gets it wrong) | bytes
+in0 b,0x10 | in0 b,(10h) | ed0010
+in0 a,0x10 | in0 a,(10h) | ed3810
+in0 0x10 | - | ed3010
+out0 0x10,b | out0 (10h),b | ed0110
+out0 0x10,a | out0 (10h),a | ed3910
+tst b | tst b | ed04
+tst (hl) | tst (hl) | ed34
+tst 5 | tst 5 | ed6405
+mlt bc | mlt bc | ed4c
+mlt sp | mlt sp | ed7c
+tstio 5 | tstio 5 | ed7405
+slp | slp | ed76
+otim | otim | ed83
+otdmr | otdmr | ed9b
+in0 b,(0x10)   | in0 b,(10h)  | ed0010
+out0 (0x10),a  | out0 (10h),a | ed3910

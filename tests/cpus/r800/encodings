@@ -1,0 +1,11 @@
+# ASCII R800: only the multiply operand forms kept as guaranteed; the
+# others are in rejects.
+# instruction | the same for n80 (- when n80 lacks it or gets it wrong) | bytes
+mulub a,b   | mulub a,b   | edc1
+mulub a,c   | mulub a,c   | edc9
+mulub a,d   | mulub a,d   | edd1
+mulub a,e   | mulub a,e   | edd9
+muluw hl,bc | muluw hl,bc | edc3
+muluw hl,sp | muluw hl,sp | edf3
+ld ixh,5    | ld ixh,5    | dd2605
+add iyl     | add a,iyl   | fd85

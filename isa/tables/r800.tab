@@ -1,0 +1,28 @@
+; r800.tab - ASCII R800 (MSX turbo R): the Z80 (z80.tab) plus its
+; multiply instructions. The R800
+; documents the index-register byte forms (IXH/IXL/IYH/IYL, class
+; z80ix8); the rest of the undocumented Z80 is left out - SLL (CB 30)
+; behaves as SLA on the R800, and its undocumented flag bits differ.
+
+.ARCH r800
+.INCLUDE z80.tab
+
+.CLASS r800=0x10
+
+.CPU r800 classes=i8080,z80,z80ix8,r800
+
+; ---- ASCII R800 (MSX turbo R) ----
+; Unsigned multiplies:
+;   MULUB A,r   ED C1+8r   HL = A * r      8x8, 14 T-states
+;   MULUW HL,rr ED C3+16rr DE:HL = HL * rr 16x16, 36 T-states
+; S and P/V cleared, Z on a zero product, C when it exceeds 8 / 16 bits,
+; H and N kept. The encoding slots hold 11 forms, not all guaranteed by
+; the hardware: only MULUB A,B/C/D/E and MULUW HL,BC/SP are here;
+; MULUB A,H/L/A and MULUW HL,DE/HL are left out (the assembler refuses
+; them, the code generator never uses them).
+.INSTR mulub a,b  ED C1 CLASS=r800
+.INSTR mulub a,c  ED C9 CLASS=r800
+.INSTR mulub a,d  ED D1 CLASS=r800
+.INSTR mulub a,e  ED D9 CLASS=r800
+.INSTR muluw hl,bc ED C3 CLASS=r800
+.INSTR muluw hl,sp ED F3 CLASS=r800
