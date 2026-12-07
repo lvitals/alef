@@ -22,9 +22,24 @@ It is built for two audiences at once:
 ## What it does
 
 ```
-            ┌──────────── alefc (driver) ────────────┐
- .l / .c ──▶ preprocessor ─▶ front-end ─▶ Alef IR ─▶ back-end ─▶ alef-as ─▶ alef-ld ─▶ executable
-                             (Alef + C)               (per arch)   (tables)    (ELF / raw image)
+   .l (Alef) / .c (C99)
+      │
+┌─────┼─ alefc (driver) ─────────────────────┐
+│     v                                      │
+│   preprocessor                             │
+│     v                                      │
+│   front-end        Alef + C                │
+│     v                                      │
+│   Alef IR                                  │
+│     v                                      │
+│   back-end         one per arch            │
+│     v                                      │
+│   alef-as          encoding tables         │
+│     v                                      │
+│   alef-ld                                  │
+└─────┼──────────────────────────────────────┘
+      v
+   executable (ELF / raw image)
 ```
 
 | Machines | Platforms |

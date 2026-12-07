@@ -24,9 +24,24 @@ Ela é feita para dois públicos ao mesmo tempo:
 ## O que ela faz
 
 ```
-            ┌──────────── alefc (driver) ────────────┐
- .l / .c ──▶ pré-processador ─▶ front-end ─▶ Alef IR ─▶ back-end ─▶ alef-as ─▶ alef-ld ─▶ executável
-                                (Alef + C)               (por arch)   (tabelas)   (ELF / imagem crua)
+   .l (Alef) / .c (C99)
+      │
+┌─────┼─ alefc (driver) ─────────────────────┐
+│     v                                      │
+│   pré-processador                          │
+│     v                                      │
+│   front-end        Alef + C                │
+│     v                                      │
+│   Alef IR                                  │
+│     v                                      │
+│   back-end         um por arch             │
+│     v                                      │
+│   alef-as          tabelas de codificação  │
+│     v                                      │
+│   alef-ld                                  │
+└─────┼──────────────────────────────────────┘
+      v
+   executável (ELF / imagem crua)
 ```
 
 | Máquinas | Plataformas |
