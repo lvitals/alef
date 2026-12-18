@@ -554,6 +554,7 @@ endif
 	install -m644 $(INCDIR)/alef/*.h $(INSTALLALEFINCLUDEDIR)/
 	install -d $(INSTALLALEFINCLUDEDIR)/../hostshim/sys
 	install -m644 $(INCDIR)/hostshim/sys/cdefs.h $(INSTALLALEFINCLUDEDIR)/../hostshim/sys/
+	install -m644 $(INCDIR)/alefc-predef.h $(INSTALLALEFINCLUDEDIR)/../
 	install -d $(MAN1DIR) $(DOCDIR)
 	install -m644 man/1/alefc $(MAN1DIR)/alefc.1
 	install -m644 LICENSE $(DOCDIR)/
@@ -593,6 +594,7 @@ install-alef-libc: build-alef-libc
 	$(MAKE) -C libc $(LIBCMAKEVARS) PREFIX=$(PREFIX) DESTDIR=$(DESTDIR) install
 	install -d $(INSTALLALEFINCLUDEDIR)
 	install -m644 $(INCDIR)/alef/*.h $(INSTALLALEFINCLUDEDIR)/
+	install -m644 $(INCDIR)/alefc-predef.h $(INSTALLALEFINCLUDEDIR)/../
 
 uninstall:
 	rm -f $(BINDIR)/alefc $(BINDIR)/alef-cc $(BINDIR)/alef-as $(BINDIR)/alef-ld $(BINDIR)/libalefrt.so $(BINDIR)/libalefstd6.a $(BINDIR)/libalefrt6.a $(BINDIR)/libalefubsan6.a

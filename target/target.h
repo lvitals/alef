@@ -55,6 +55,11 @@ struct TargetArch {
 	const char *name;	/* ISA spelling: .tab, alef-as, alef-ld -march= */
 	const char *label;	/* public spelling used by product names */
 	TargetArchId family;	/* the Arch whose ABI and platforms it shares */
+	/* the host cpp's -march spelling of the ISA level this Arch's
+	 * assembler encodes, so cpp predefines its macros (__SSE2__, no
+	 * __FMA__ ...) and not those of the host compiler's default; 0 when
+	 * the host cpp has no such Arch */
+	const char *cpp_march;
 };
 
 struct TargetAbi {

@@ -45,7 +45,7 @@
 #include <pthread.h>
 
 int	ac;
-char	*av[512];
+char	*av[256];
 int	Epp;		/* -E: preprocess only (cpp's output goes to -o / stdout) */
 
 /*
@@ -187,17 +187,6 @@ ccmain(int argc, char *argv[])
 	 * libc/include/tgmath.h keys its __typeof__ path on it */
 	av[ac++] = "-D__alefc__=1";
 	/*
-	 * GCC 15+ cpp implements `__has_extension(c_atomic)` as a real
-	 * builtin returning true even after `-U__GNUC__`. Code then picks
-	 * `__atomic_load_n` / `__atomic_store_n`, which this frontend does
-	 * not provide. Force the portable fallback.
-	 * `-Wno-builtin-macro-redefined` keeps cpp quiet about overriding
-	 * those builtins (plain `-U`/`-D` alone warns on GCC 15+).
-	 */
-	av[ac++] = "-Wno-builtin-macro-redefined";
-	av[ac++] = "-D__has_extension(x)=0";
-	av[ac++] = "-D__has_feature(x)=0";
-	/*
 	 * Headers (linux/types.h) declare __int128 typedefs only under
 	 * __SIZEOF_INT128__: C sources have __int128 (decl.c int128type())
 	 * and get it defined below, once the source language is known;
@@ -213,37 +202,6 @@ ccmain(int argc, char *argv[])
 	av[ac++] = "-U__pic__";
 	av[ac++] = "-U__PIE__";
 	av[ac++] = "-U__pie__";
-	/*
-	 * cpp also predefines the ISA-extension macros of the HOST compiler's
-	 * own target (a distro GCC built with a newer default -march, or a
-	 * CI runner's, defines __FMA__/__AVX__/...). They do not describe
-	 * this compiler's target: the x86_64 assembler table has baseline
-	 * x86-64 + SSE2 only, so libc's `#if __FMA__` fma.c emitted
-	 * vfmadd132sd, which alef-as rejects. Undefine them so sources take
-	 * their portable path.
-	 */
-	{
-		static char *isamacros[] = {
-			"__SSE3__", "__SSSE3__", "__SSE4_1__", "__SSE4_2__",
-			"__SSE4A__", "__POPCNT__", "__LZCNT__", "__ABM__",
-			"__BMI__", "__BMI2__", "__TBM__", "__ADX__", "__MOVBE__",
-			"__AVX__", "__AVX2__", "__AVXVNNI__", "__AVX512F__",
-			"__AVX512CD__", "__AVX512DQ__", "__AVX512BW__",
-			"__AVX512VL__", "__FMA__", "__FMA4__", "__XOP__",
-			"__F16C__", "__AES__", "__PCLMUL__", "__SHA__",
-			"__RDRND__", "__RDSEED__", "__CRC32__",
-			/* with FMA, cpp also says fma() is fast: libm's log/
-			 * log2/pow then call __builtin_fma, absent here */
-			"__FP_FAST_FMA", "__FP_FAST_FMAF", "__FP_FAST_FMAL",
-			"__FP_FAST_FMAF32", "__FP_FAST_FMAF64",
-			"__FP_FAST_FMAF32x", "__FP_FAST_FMAF64x",
-			"__FP_FAST_FMAF128",
-		};
-		int k;
-
-		for(k = 0; k < (int)(sizeof isamacros / sizeof isamacros[0]); k++)
-			av[ac++] = smprint("-U%s", isamacros[k]);
-	}
 	/*
 	 * Pin cpp's own C standard version instead of letting it default
 	 * to whatever this system's GCC happens to ship with - real,
@@ -486,6 +444,19 @@ ccmain(int argc, char *argv[])
 	p = getenv("ALEF_SYSINC");
 	if(p && *p)
 		av[ac++] = smprint("-I%s", p);
+	/*
+	 * include/alefc-predef.h, sibling of include/alef as hostshim is:
+	 * __has_extension/__has_feature answer 0 (see the header).
+	 */
+	p = getenv("ALEFINC");
+	if(p && *p) {
+		char *e = strrchr(p, '/');
+
+		if(e != nil) {
+			av[ac++] = "-include";
+			av[ac++] = smprint("%.*s/alefc-predef.h", (int)(e - p), p);
+		}
+	}
 	/*
 	 * A cross/sysroot build may need cpp's implicit host include search
 	 * disabled altogether.  Keep this separate from ALEF_SYSINC: pointing
@@ -749,6 +720,14 @@ compile(const CompilationContext *context, char *s, char *of)
 
 	if(cmode)
 		av[ac++] = "-D__SIZEOF_INT128__=16";
+	/*
+	 * cpp predefines the ISA macros of the host compiler's default
+	 * -march (a distro or CI GCC may default to one with FMA/AVX: libc's
+	 * fma.c then took its vfmadd132sd path, and log.c __builtin_fma).
+	 * Name the level the target's assembler encodes instead.
+	 */
+	if(context->target->arch->cpp_march != nil)
+		av[ac++] = smprint("-march=%s", context->target->arch->cpp_march);
 	if(context->codegen.pic) {
 		av[ac++] = smprint("-D__PIC__=%d", context->codegen.pic);
 		av[ac++] = smprint("-D__pic__=%d", context->codegen.pic);

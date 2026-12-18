@@ -5,7 +5,8 @@
 #define ZARCH(id, name)	[TARGET_ARCH_##id] = { TARGET_ARCH_##id, name, name, TARGET_ARCH_Z80 }
 
 static const TargetArch arches[] = {
-	[TARGET_ARCH_X86_64] = { TARGET_ARCH_X86_64, "x86_64", "amd64", TARGET_ARCH_X86_64 },
+	/* isa/tables/x86_64.tab: baseline x86-64 (SSE2) */
+	[TARGET_ARCH_X86_64] = { TARGET_ARCH_X86_64, "x86_64", "amd64", TARGET_ARCH_X86_64, "x86-64" },
 	[TARGET_ARCH_RISCV64] = { TARGET_ARCH_RISCV64, "riscv64", "riscv64", TARGET_ARCH_RISCV64 },
 	/* the Z80 family, in the order the processors descend from each other */
 	ZARCH(I8080, "8080"),
