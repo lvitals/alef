@@ -45,7 +45,7 @@
 #include <pthread.h>
 
 int	ac;
-char	*av[256];
+char	*av[512];
 int	Epp;		/* -E: preprocess only (cpp's output goes to -o / stdout) */
 
 /*
@@ -213,6 +213,31 @@ ccmain(int argc, char *argv[])
 	av[ac++] = "-U__pic__";
 	av[ac++] = "-U__PIE__";
 	av[ac++] = "-U__pie__";
+	/*
+	 * cpp also predefines the ISA-extension macros of the HOST compiler's
+	 * own target (a distro GCC built with a newer default -march, or a
+	 * CI runner's, defines __FMA__/__AVX__/...). They do not describe
+	 * this compiler's target: the x86_64 assembler table has baseline
+	 * x86-64 + SSE2 only, so libc's `#if __FMA__` fma.c emitted
+	 * vfmadd132sd, which alef-as rejects. Undefine them so sources take
+	 * their portable path.
+	 */
+	{
+		static char *isamacros[] = {
+			"__SSE3__", "__SSSE3__", "__SSE4_1__", "__SSE4_2__",
+			"__SSE4A__", "__POPCNT__", "__LZCNT__", "__ABM__",
+			"__BMI__", "__BMI2__", "__TBM__", "__ADX__", "__MOVBE__",
+			"__AVX__", "__AVX2__", "__AVXVNNI__", "__AVX512F__",
+			"__AVX512CD__", "__AVX512DQ__", "__AVX512BW__",
+			"__AVX512VL__", "__FMA__", "__FMA4__", "__XOP__",
+			"__F16C__", "__AES__", "__PCLMUL__", "__SHA__",
+			"__RDRND__", "__RDSEED__", "__CRC32__",
+		};
+		int k;
+
+		for(k = 0; k < (int)(sizeof isamacros / sizeof isamacros[0]); k++)
+			av[ac++] = smprint("-U%s", isamacros[k]);
+	}
 	/*
 	 * Pin cpp's own C standard version instead of letting it default
 	 * to whatever this system's GCC happens to ship with - real,
