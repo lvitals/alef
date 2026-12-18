@@ -2447,7 +2447,7 @@ parse_source(const char *path, FILE *f, const char *text,
 				unsigned char name[512];
 				char path[1024];
 				FILE *inc;
-				char *buf;
+				char *buf = NULL;
 				long len;
 				int k;
 

@@ -2534,6 +2534,7 @@ yylex_(void)
 			   (t2 == ';' || (t2 == ',' && (cmode || (lasttok != '(' && lasttok != ','))))){
 				YYSTYPE tv;
 
+				tv = v;	/* keeps the token's position */
 				tv.sym = v.sym;
 				pushtok[0] = t2;
 				pushval[0] = v2;
@@ -2610,6 +2611,7 @@ yylex_(void)
 				   t3 == '=' || t3 == '['){
 					YYSTYPE tv;
 
+					tv = v2;	/* keeps the token's position */
 					tv.sym = v2.ltype.s;
 					pushtok[0] = Tid;
 					pushval[0] = tv;
@@ -2888,6 +2890,7 @@ yylex_(void)
 					}else{
 						YYSTYPE tv;
 
+						tv = v;	/* keeps the token's position */
 						tv.sym = v.ltype.s;
 						pushtok[0] = t2;
 						pushval[0] = v2;
@@ -2902,6 +2905,7 @@ yylex_(void)
 				}else{
 					YYSTYPE tv;
 
+					tv = v;	/* keeps the token's position */
 					tv.sym = v.ltype.s;
 					pushtok[0] = t2;
 					pushval[0] = v2;
@@ -2968,6 +2972,7 @@ yylex_(void)
 				 */
 				YYSTYPE tv;
 
+				tv = v;	/* keeps the token's position */
 				tv.sym = v.ltype.s;
 				pushtok[0] = t2;
 				pushval[0] = v2;

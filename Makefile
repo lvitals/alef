@@ -111,13 +111,15 @@ TOOLCFLAGS := $(CSTD) $(WARN) $(CPPFLAGS) -O2 -g -fcommon -MMD -MP
 # expressions, used for the tuple operator and `proc`/`task` argument
 # marshaling), so holding *generated* code to that bar would be
 # flagging cemit.c's own documented design, not a real problem in the
-# translated program. -Wno-main similarly silences a warning about
-# something this project does on purpose, consistently, everywhere:
-# Alef's own `main` is declared `void main(void)`, never `int`, and
-# is meant to end by falling off the end or calling terminate()/
-# exits() (users_guide.md; see cemit_func()'s own note on why), not by
-# `return`ing a status - there is no "fix" here to apply.
-SAMPLECFLAGS := -std=c99 -Wall -Wextra -Wno-main -I$(RUNTIMEINCDIR) -pthread
+# translated program.
+#
+# -O2: `become f(args)` must run in constant stack space (21_become,
+# become_mutual: millions of calls in a chain). The emitted C marks
+# such calls with musttail where the compiler has that attribute
+# (cemit_finish()); elsewhere it is the optimizer that turns those
+# tail calls into jumps, which a compiler does not do without
+# optimization.
+SAMPLECFLAGS := -std=c99 -O2 -Wall -Wextra -I$(RUNTIMEINCDIR) -pthread
 
 # globl.h declares several arrays (not[], inverted[], treeop[], and
 # more as further files are ported) as `Extern T x[];` - deliberately
@@ -931,10 +933,10 @@ $(BUILDDIR)/libcpm-$(1).a: $(Z80CPMSRC)/rtcpm.l $(Z80CPMSRC)/rtcpm_flt.l $(call 
 # processor's code), CP/M and bare: the libc tree's own make decides what
 # is out of date.
 $(BUILDDIR)/libc-$(1).a: $(BOOTSTRAP_ALEFC) $(BOOTSTRAP_ALEFCC) $(BUILDDIR)/alef-as FORCE
-	@$(MAKE) -s --no-print-directory -C libc $(call Z80LIBCVARS,$(1),cpm) all
+	@$$(MAKE) -s --no-print-directory -C libc $(call Z80LIBCVARS,$(1),cpm) all
 	@cmp -s $(BUILDDIR)/libc/$(1)-cpm/libc.a $$@ || cp $(BUILDDIR)/libc/$(1)-cpm/libc.a $$@
 $(BUILDDIR)/libc-$(1)-bare.a: $(BOOTSTRAP_ALEFC) $(BOOTSTRAP_ALEFCC) $(BUILDDIR)/alef-as FORCE
-	@$(MAKE) -s --no-print-directory -C libc $(call Z80LIBCVARS,$(1),bare) all
+	@$$(MAKE) -s --no-print-directory -C libc $(call Z80LIBCVARS,$(1),bare) all
 	@cmp -s $(BUILDDIR)/libc/$(1)-bare/libc.a $$@ || cp $(BUILDDIR)/libc/$(1)-bare/libc.a $$@
 # The product's C headers (alef/libc for ARCH=z80), staged where alefc
 # looks for them: build/targets/<product>/include, installed as
@@ -942,10 +944,10 @@ $(BUILDDIR)/libc-$(1)-bare.a: $(BOOTSTRAP_ALEFC) $(BOOTSTRAP_ALEFCC) $(BUILDDIR)
 # compile against them without ALEF_SYSINC.
 $(BUILDDIR)/targets/$(1)-cpm/include/stdio.h: $(BUILDDIR)/libc-$(1).a $(LIBCHEADERS)
 	@rm -rf $(BUILDDIR)/targets/$(1)-cpm/include
-	@$(MAKE) -s --no-print-directory -C libc $(call Z80LIBCVARS,$(1),cpm) DESTDIR= includedir=$(abspath $(BUILDDIR))/targets/$(1)-cpm/include install-headers
+	@$$(MAKE) -s --no-print-directory -C libc $(call Z80LIBCVARS,$(1),cpm) DESTDIR= includedir=$(abspath $(BUILDDIR))/targets/$(1)-cpm/include install-headers
 $(BUILDDIR)/targets/$(1)-bare/include/stdio.h: $(BUILDDIR)/libc-$(1)-bare.a $(LIBCHEADERS)
 	@rm -rf $(BUILDDIR)/targets/$(1)-bare/include
-	@$(MAKE) -s --no-print-directory -C libc $(call Z80LIBCVARS,$(1),bare) DESTDIR= includedir=$(abspath $(BUILDDIR))/targets/$(1)-bare/include install-headers
+	@$$(MAKE) -s --no-print-directory -C libc $(call Z80LIBCVARS,$(1),bare) DESTDIR= includedir=$(abspath $(BUILDDIR))/targets/$(1)-bare/include install-headers
 endef
 LIBCHEADERS := $(wildcard libc/include/*.h libc/arch/generic/bits/* libc/arch/z80/bits/*)
 Z80LIBCVARS = ARCH=z80 PLATFORM=$(2) LIBC_MARCH=$(1) \
@@ -1051,7 +1053,7 @@ $(BUILDDIR)/check_toolchain_conf: $(TESTDIR)/bare/check_toolchain_conf.c | $(BUI
 
 # Canonical ALEF_TARGETS configs: resolve + toolchain.conf + install flags.
 test-target-matrix: $(BUILDDIR)/check_toolchain_conf $(TOOLSBUILD)/run_target_matrix
-	@$(TOOLSBUILD)/run_target_matrix $(abspath .) $(BUILDDIR)/check_toolchain_conf \
+	+@$(TOOLSBUILD)/run_target_matrix $(abspath .) $(BUILDDIR)/check_toolchain_conf \
 		$(abspath $(BUILDDIR)/stage-matrix)
 
 $(BUILDDIR)/check_arch_objs: $(TESTDIR)/bare/check_arch_objs.c | $(BUILDDIR)
@@ -1062,7 +1064,7 @@ $(BUILDDIR)/check_tool_size: $(TESTDIR)/bare/check_tool_size.c | $(BUILDDIR)
 
 # Slim z80-bare: no other-arch objects; alef-cc smaller than ALEF_TARGETS=all.
 test-size-gates: $(BUILDDIR)/check_arch_objs $(BUILDDIR)/check_tool_size $(BOOTSTRAP_ALEFCC) $(TOOLSBUILD)/run_size_gates
-	@$(TOOLSBUILD)/run_size_gates $(abspath .) $(BUILDDIR)/check_arch_objs \
+	+@$(TOOLSBUILD)/run_size_gates $(abspath .) $(BUILDDIR)/check_arch_objs \
 		$(BUILDDIR)/check_tool_size $(abspath $(BUILDDIR))
 
 # Suite aliases (product-oriented names).
@@ -1077,8 +1079,8 @@ test-riscv64-linux: test-riscv64-native
 Z80_TEST_CPUS := 8080 z180 ez80 r800 z280
 
 test-z80-native: $(BOOTSTRAP_ALEFC) $(BUILDDIR)/cpm $(foreach c,$(Z80FAMILY_LIBCPUS),$(BUILDDIR)/rtsoft-$(c).a $(BUILDDIR)/libcpm-$(c).a $(BUILDDIR)/libalef-$(c).a $(BUILDDIR)/libc-$(c).a) $(TOOLSBUILD)/run_z80_native_tests
-	@$(TOOLSBUILD)/run_z80_native_tests $(BOOTSTRAP_ALEFC) $(INCDIR)/alef $(or $(CPM),$(BUILDDIR)/cpm) $(BUILDDIR)/rtsoft-z80.a
-	@for cpu in $(Z80_TEST_CPUS); do \
+	+@$(TOOLSBUILD)/run_z80_native_tests $(BOOTSTRAP_ALEFC) $(INCDIR)/alef $(or $(CPM),$(BUILDDIR)/cpm) $(BUILDDIR)/rtsoft-z80.a
+	+@for cpu in $(Z80_TEST_CPUS); do \
 		$(TOOLSBUILD)/run_z80_native_tests $(BOOTSTRAP_ALEFC) $(INCDIR)/alef \
 			$(or $(CPM),$(BUILDDIR)/cpm) $(BUILDDIR)/rtsoft-$$cpu.a $$cpu || exit 1; \
 	done
@@ -1109,16 +1111,16 @@ test-driver: $(BOOTSTRAP_ALEFC) $(BOOTSTRAP_ALEFCC) $(HOSTEDRT) $(TOOLSBUILD)/ru
 
 # Stage install-alef-libc (DESTDIR) and compile/link against the sysroot.
 test-alef-libc: $(BOOTSTRAP_ALEFC) $(HOSTEDRT) $(TOOLSBUILD)/run_alef_libc_test
-	@$(TOOLSBUILD)/run_alef_libc_test $(BOOTSTRAP_ALEFC) $(INCDIR)/alef
+	+@$(TOOLSBUILD)/run_alef_libc_test $(BOOTSTRAP_ALEFC) $(INCDIR)/alef
 
 test-c99: $(BOOTSTRAP_ALEFC) $(HOSTEDRT) $(TOOLSBUILD)/run_c99_tests
 	@$(TOOLSBUILD)/run_c99_tests $(BOOTSTRAP_ALEFC)
 
 test-libm: $(BOOTSTRAP_ALEFC) $(HOSTEDRT) $(TOOLSBUILD)/run_libm_test
-	@$(TOOLSBUILD)/run_libm_test $(abspath $(BOOTSTRAP_ALEFC)) $(abspath libc)
+	+@$(TOOLSBUILD)/run_libm_test $(abspath $(BOOTSTRAP_ALEFC)) $(abspath libc)
 
 test-libposix: $(BOOTSTRAP_ALEFC) $(HOSTEDRT) $(TOOLSBUILD)/run_libposix_test
-	@$(TOOLSBUILD)/run_libposix_test $(abspath $(BOOTSTRAP_ALEFC)) $(abspath libc)
+	+@$(TOOLSBUILD)/run_libposix_test $(abspath $(BOOTSTRAP_ALEFC)) $(abspath libc)
 
 test-libc-asm: $(BUILDDIR)/alef-as $(TOOLSBUILD)/run_libc_asm_tests
 	@$(TOOLSBUILD)/run_libc_asm_tests $(BUILDDIR)/alef-as libc
@@ -1137,6 +1139,10 @@ compare-codegen: $(COMPARE_CODEGEN)
 	@$(COMPARE_CODEGEN) $(if $(CMP_OUT),-o $(CMP_OUT)) $(ALEF_BIN) $(REF_BIN) $(FUNCS)
 
 # Suites selected by the current ALEF_TARGETS resolution.
+# A recipe whose test runner calls make itself (run_target_matrix,
+# run_size_gates, run_z80_native_tests, run_alef_libc_test,
+# run_libm_test, run_libposix_test) starts with `+`: make then treats
+# it as a recursive make and shares its job slots with it.
 TEST_ALWAYS := test-architecture test-ir check-six-coverage test-target-print test-sysroot test-install-filter test-target-matrix test-size-gates test-data-model test-alef-libc test-c99 test-libm test-libc-asm test-libposix
 
 test-architecture: $(CHECK_COMPILER_ARCHITECTURE)
@@ -1195,10 +1201,10 @@ test: $(TESTBINS) $(TEST_ALWAYS) $(TEST_SELECTED)
 # ordinary link from under a second into over two minutes. Skipping it
 # by name keeps this target's own signal (alefc/alef-cc/alef-as/alef-ld
 # only) fast and free of noise from a tool this project has no way to
-# fix anyway. The host C compiler (`cc`, `gcc`, `clang`) is skipped for
-# the same reason: test_shared links libraries with it, and Ubuntu's GCC
-# 13 cc1 alone reports "uninitialised value" errors from its own
-# register allocator; skipping the driver leaves cc1, as and ld
+# fix anyway. The host C compiler (`cc`) is skipped for the same
+# reason: test_shared links libraries with it, and a distribution's
+# compiler may report "uninitialised value" errors of its own (Ubuntu
+# 24.04's does); skipping the driver leaves the programs it runs
 # untraced too.
 #
 # ALEF_TEST_SKIP_OVERFLOW=1: test_task_runtime's deliberate guard-page
@@ -1237,7 +1243,7 @@ test: $(TESTBINS) $(TEST_ALWAYS) $(TEST_SELECTED)
 # target's own startup genuinely needs, while bounding the worst case
 # to a small fraction of ALEFC_TIMEOUT instead of consuming the whole
 # budget outright.
-VALGRIND := env DEBUGINFOD_TIMEOUT=3 valgrind --quiet --error-exitcode=97 --leak-check=no --track-origins=yes --trace-children=yes --trace-children-skip=*/ldconfig,*/cc,*/gcc,*/clang
+VALGRIND := env DEBUGINFOD_TIMEOUT=3 valgrind --quiet --error-exitcode=97 --leak-check=no --track-origins=yes --trace-children=yes --trace-children-skip=*/ldconfig,*/cc
 
 valgrind: $(TESTBINS) $(BOOTSTRAP_ALEFC) $(BUILDDIR)/alef-ld $(HOSTEDRT) $(TOOLSBUILD)/run_native_tests $(TOOLSBUILD)/run_native_diag_tests $(TOOLSBUILD)/run_object_tests $(TOOLSBUILD)/run_link_tests
 	@status=0; \

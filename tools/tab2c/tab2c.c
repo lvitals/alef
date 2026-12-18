@@ -506,7 +506,7 @@ static void d_reloc(char **tok, int ntok)
 
 static void d_class(char **tok, int ntok)
 {
-	char *eq;
+	char *eq = NULL;
 	char name[MAXNAME];
 	unsigned bit;
 	int i;

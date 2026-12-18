@@ -234,6 +234,7 @@ optimize(Reprog *pp)
 	Reinst *inst, *target;
 	int size;
 	Reprog *npp;
+	ulint opp;
 	lint diff;	/* was int: a 32-bit assumption; realloc() may move the
 			 * program further than 2GB away on a 64-bit target */
 	Reclass *cl;
@@ -254,10 +255,19 @@ optimize(Reprog *pp)
 	 *  and then relocate the code.
 	 */
 	size = sizeof(Reprog) + (freep - pp->firstinst)*sizeof(Reinst);
+	/*
+	 * Once realloc() moves the block, the old pointer pp may no
+	 * longer be read, not even to subtract it.  Its address is kept
+	 * as an integer beforehand, and the relocation distance comes
+	 * from that.
+	 */
+	opp = (ulint)pp;
 	npp = realloc(pp, size);
-	if(npp==nil || npp==pp)
+	if(npp == nil)
 		return pp;
-	diff = (byte *)npp - (byte *)pp;
+	diff = (lint)((ulint)npp - opp);
+	if(diff == 0)
+		return npp;
 	freep = (Reinst *)((byte *)freep + diff);
 	for(inst=npp->firstinst; inst<freep; inst++){
 		switch(inst->type){

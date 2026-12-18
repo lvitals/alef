@@ -1216,7 +1216,7 @@ tyunalloc(Node *n)
 			s = "";
 			if(n->sym && n->sym->name)
 				s = n->sym->name;
-				diag(n, "bad type for unalloc: %T %s", n->t, s);
+			diag(n, "bad type for unalloc: %T %s", n->t, s);
 			return 1;
 		}
 		n->left = dupn(alf);

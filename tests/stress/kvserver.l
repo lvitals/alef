@@ -250,6 +250,7 @@ main(int argc, byte **argv)
 	lint ops, o, served, t0, last;
 
 	secs = 0;
+	t0 = 0;
 	if(argc == 3 && strcmp(argv[1], "-t") == 0)
 		secs = strtoi(argv[2], nil, 10);
 	if(secs > 0) {

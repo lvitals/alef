@@ -113,7 +113,10 @@ readelfobj(Objfile *f, unsigned char *buf, long n)
 		if(type == 8 && (flags & 1) && !(flags & 4)) section = Obj6Bss;
 		else if(type == 14) section = Obj6Init;
 		else if(type == 15) section = Obj6Fini;
-		else if(type == 1) section = flags & 4 ? Obj6Code : flags & 1 ? Obj6Data : Obj6Rodata;
+		/* SHT_PROGBITS; clang types .eh_frame SHT_X86_64_UNWIND
+		 * (0x70000001) where gcc uses SHT_PROGBITS: the same bytes. */
+		else if(type == 1 || type == 0x70000001)
+			section = flags & 4 ? Obj6Code : flags & 1 ? Obj6Data : Obj6Rodata;
 		else fatal("'%s': unsupported allocated ELF section type %d", f->name, type);
 		if((section == Obj6Init || section == Obj6Fini) && (size % 8 || alignment > 8))
 			fatal("'%s': invalid ELF constructor array", f->name);

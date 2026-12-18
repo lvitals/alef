@@ -2,12 +2,12 @@
 
 #include <string.h>
 
-#define ZARCH(id, name)	[TARGET_ARCH_##id] = { TARGET_ARCH_##id, name, name, TARGET_ARCH_Z80 }
+#define ZARCH(id, name)	[TARGET_ARCH_##id] = { TARGET_ARCH_##id, name, name, TARGET_ARCH_Z80, 0 }
 
 static const TargetArch arches[] = {
 	/* isa/tables/x86_64.tab: baseline x86-64 (SSE2) */
 	[TARGET_ARCH_X86_64] = { TARGET_ARCH_X86_64, "x86_64", "amd64", TARGET_ARCH_X86_64, "x86-64" },
-	[TARGET_ARCH_RISCV64] = { TARGET_ARCH_RISCV64, "riscv64", "riscv64", TARGET_ARCH_RISCV64 },
+	[TARGET_ARCH_RISCV64] = { TARGET_ARCH_RISCV64, "riscv64", "riscv64", TARGET_ARCH_RISCV64, 0 },
 	/* the Z80 family, in the order the processors descend from each other */
 	ZARCH(I8080, "8080"),
 	ZARCH(Z80, "z80"),
@@ -56,20 +56,20 @@ enum {
 
 static const Target targets[] = {
 	[AMD64_LINUX] = { "amd64-linux", ARCH(X86_64), ABI(SYSV_X86_64), PLATFORM(LINUX),
-	  { 1, 1, 0, 1, 0, 1, 1, 1 }, 0 },
+	  { 1, 1, 0, 1, 0, 1, 1, 1 }, 0, 0, 0, 0, 0 },
 	[AMD64_BARE] = { "amd64-bare", ARCH(X86_64), ABI(SYSV_X86_64), PLATFORM(BARE),
-	  { 0, 0, 1, 0, 1, 1, 0, 0 }, 0 },
+	  { 0, 0, 1, 0, 1, 1, 0, 0 }, 0, 0, 0, 0, 0 },
 	[AMD64_ELF] = { "amd64-elf", ARCH(X86_64), ABI(SYSV_X86_64), PLATFORM(ELF),
-	  { 0, 1, 0, 0, 1, 1, 0, 0 }, 0 },
+	  { 0, 1, 0, 0, 1, 1, 0, 0 }, 0, 0, 0, 0, 0 },
 	/* RISC-V: Alef concurrency through the portable runtime's coroutines.
 	 * No dynamic linking yet (alef-ld has no RISC-V PLT/GOT), so hosted
 	 * links are static: dynamic_link = 0 makes the driver say so. */
 	[RISCV64_LINUX] = { "riscv64-linux", ARCH(RISCV64), ABI(RISCV_LP64), PLATFORM(LINUX),
-	  { 1, 1, 0, 1, 0, 1, 0, 0 }, 0, 0, 0, "libalef-riscv64.a" },
+	  { 1, 1, 0, 1, 0, 1, 0, 0 }, 0, 0, 0, "libalef-riscv64.a", 0 },
 	[RISCV64_BARE] = { "riscv64-bare", ARCH(RISCV64), ABI(RISCV_LP64), PLATFORM(BARE),
-	  { 1, 0, 1, 0, 1, 1, 0, 0 }, 0, 0, 0, "libalef-riscv64-bare.a" },
+	  { 1, 0, 1, 0, 1, 1, 0, 0 }, 0, 0, 0, "libalef-riscv64-bare.a", 0 },
 	[RISCV64_ELF] = { "riscv64-elf", ARCH(RISCV64), ABI(RISCV_LP64), PLATFORM(ELF),
-	  { 0, 1, 0, 0, 1, 1, 0, 0 }, 0 },
+	  { 0, 1, 0, 0, 1, 1, 0, 0 }, 0, 0, 0, 0, 0 },
 	/* Z80 family, one pair per processor: CP/M programs load at the
 	 * TPA; bare images start at the reset vector. Both link the
 	 * processor's own rtsoft (software arithmetic), the C library

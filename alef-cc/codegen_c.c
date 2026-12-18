@@ -221,7 +221,9 @@ mayfall(Node *n)
  * copies its variable arguments into a local array on entry - with
  * va_start/va_arg, as many as Nvarg - and `...` is that array. The
  * slots have the type `...` is cast to (`((int*)...)[i]`, the guide's
- * avg(), gets int slots), or are 8-byte words when it isn't cast.
+ * avg(), gets int slots), or that of the pointer it is assigned to
+ * uncast (`void **p = ...` gets void* slots), or are 8-byte words
+ * otherwise.
  * Like the original, reading past the arguments actually passed
  * yields garbage, not an error - and for the same reason the copy has
  * a fixed size: a variadic function cannot know how many arguments it
@@ -241,7 +243,8 @@ isvargmark(Node *n)
 /*
  * Collect the `...` marks: into args[] those passed straight as a call
  * argument (argpos: under an OCALL's argument list), into marks[] the
- * others. elem: the pointee of the first cast applied to one.
+ * others. elem: the pointee of the first cast applied to one, or of
+ * the pointer one is assigned to.
  */
 static void
 findvarg(Node *n, Node *par, int argpos, Node **marks, int *nmark,
@@ -275,6 +278,14 @@ findvarg(Node *n, Node *par, int argpos, Node **marks, int *nmark,
 			   x.par->t->type == TIND && x.par->t->next != nil &&
 			   x.par->t->next->size > 0 && *elem == nil)
 				*elem = x.par->t->next;
+			/* uncast, `p = ...`: the slots have the type p points
+			 * to, so they are read through the type they were
+			 * stored with (C's aliasing rules) */
+			if(x.par != nil && x.par->type == OASGN && x.par->right == n &&
+			   x.par->left != nil && x.par->left->t != nil &&
+			   x.par->left->t->type == TIND && x.par->left->t->next != nil &&
+			   x.par->left->t->next->size > 0 && *elem == nil)
+				*elem = x.par->left->t->next;
 			if(*nmark < 64)
 				marks[(*nmark)++] = n;
 			continue;

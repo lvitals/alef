@@ -952,7 +952,7 @@ walk(const TabInstr *in, const Operand *ops, unsigned char *codebuf, long thisof
 			 * covers both.
 			 */
 			const Operand *op = &ops[t->u.bitfield.operand - 1];
-			unsigned val;
+			unsigned val = 0;
 
 			if (lastopcode < 0)
 				die(lineno, "internal: /f token with no preceding opcode byte");
@@ -1163,7 +1163,7 @@ walkfields(const TabInstr *in, const Operand *ops, unsigned char *codebuf, long 
 	for (i = 0; i < in->enc.fields.nvals; i++) {
 		const TabFieldVal *fv = &in->enc.fields.vals[i];
 		int width, shift;
-		unsigned val;
+		unsigned val = 0;
 
 		shift = fieldshift(fmt, fv->field, &width);
 		if (!fv->is_operand) {

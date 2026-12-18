@@ -3154,7 +3154,7 @@ linkbin(char *outpath, char *mappath, MemLayout *layout)
 		Objfile *f = &objfiles[i];
 
 		for(j = 0; j < f->nrelocs; j++){
-			long addr, flataddr;
+			long addr = 0, flataddr;
 			unsigned char *slot;
 			Globalsym *g;
 			Obj6Sym *own;
@@ -3287,7 +3287,7 @@ linkbin(char *outpath, char *mappath, MemLayout *layout)
 			}
 			for(s = 0; s < layout->nraws; s++){
 				FILE *rf = fopen(layout->raws[s].path, "rb");
-				long rl;
+				long rl = 0;
 
 				if(rf == NULL || fseek(rf, 0, SEEK_END) != 0 || (rl = ftell(rf)) < 0 ||
 				   fseek(rf, 0, SEEK_SET) != 0)

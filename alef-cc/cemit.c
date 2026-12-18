@@ -46,10 +46,19 @@
 
 static FILE	*tout;	/* typedefs (aggr/adt/union blobs), emitted first */
 static void	cmethodproto(Node*);
+static char	*cfnparams(Type*);
 static void	completepointee(Type*);
 static char	*tbuf;
 static size_t	tbufsz;
 
+/* typed memory accessors (accessid()), emitted after tout: they need
+ * its types, and everything in fout uses them */
+static FILE	*hout;
+static char	*hbuf;
+static size_t	hbufsz;
+
+static int	accessid(Type*);
+static int	acctype(Type*);
 static FILE	*fout;	/* globals + function bodies, in declaration order */
 static char	*fbuf;
 static size_t	fbufsz;
@@ -257,6 +266,7 @@ cemit_init(void)
 	if(fout != nil)
 		return;
 	tout = open_memstream(&tbuf, &tbufsz);
+	hout = open_memstream(&hbuf, &hbufsz);
 	fout = open_memstream(&fbuf, &fbufsz);
 	pout = open_memstream(&pbuf, &pbufsz);
 }
@@ -500,7 +510,7 @@ ctypeptr(Type *t)
 		while(stars-- > 0)
 			*b++ = '*';
 		*b = '\0';
-		return smprint("%s(%s)()", ctypename(p->next), buf);
+		return smprint("%s(%s)(%s)", ctypename(p->next), buf, cfnparams(p));
 	}
 	/*
 	 * Pointer to an array (t itself an array - stars still 1, no
@@ -574,7 +584,7 @@ cdeclptr(Type *t)
 		while(stars-- > 0)
 			*b++ = '*';
 		*b = '\0';
-		return smprint("%s(%s)()", ctypename(p->next), buf);
+		return smprint("%s(%s)(%s)", ctypename(p->next), buf, cfnparams(p));
 	}
 	if(p->type == TAGGREGATE || p->type == TUNION || p->type == TADT || p->type == TXXX) {
 		Sym *tag;
@@ -656,7 +666,7 @@ ctypename(Type *t)
 		 * cdeclptr()) here. */
 		return ctypeptr(t->next);
 	case TFUNC:
-		return smprint("%s(*)()", ctypename(t->next));
+		return smprint("%s(*)(%s)", ctypename(t->next), cfnparams(t));
 	case TAGGREGATE:
 		/*
 		 * va_list (include/cshim/stdarg.h declares it as `aggr
@@ -699,7 +709,7 @@ cvardecl(FILE *f, Type *t, char *name)
 {
 	int n, stars;
 	Type *p, *elem;
-	char buf[16], *b;
+	char buf[16], *b, *fnparams;
 
 	if(t->type == TARRAY) {
 		/*
@@ -718,12 +728,14 @@ cvardecl(FILE *f, Type *t, char *name)
 		 */
 		for(elem = t; elem->type == TARRAY; elem = elem->next)
 			;
+		fnparams = "";
 		if(isfnptr(elem)) {
 			/* array of function pointers: `int (*name[3])()` */
 			b = buf;
 			for(p = elem; p->type == TIND; p = p->next)
 				*b++ = '*';
 			*b = '\0';
+			fnparams = cfnparams(p);
 			fprintf(f, "%s (%s%s", ctypename(p->next), buf, name);
 		} else
 			fprintf(f, "%s %s", ctypename(elem), name);
@@ -732,7 +744,7 @@ cvardecl(FILE *f, Type *t, char *name)
 			fprintf(f, "[%d]", n);
 		}
 		if(isfnptr(elem))
-			fputs(")()", f);
+			fprintf(f, ")(%s)", fnparams);
 		return;
 	}
 	/*
@@ -754,7 +766,7 @@ cvardecl(FILE *f, Type *t, char *name)
 		while(stars-- > 0)
 			*b++ = '*';
 		*b = '\0';
-		fprintf(f, "%s (%s%s)()", ctypename(p->next), buf, name);
+		fprintf(f, "%s (%s%s)(%s)", ctypename(p->next), buf, name, cfnparams(p));
 		return;
 	}
 	/* Pointer to array (a decayed `int m[3][3]` parameter): `int (*m)[3]` */
@@ -933,10 +945,19 @@ ctuplezip(FILE *f, Node *n, Type **m, int tmp)
 		ctuplezip(f, n->right, m, tmp);
 		return;
 	}
-	v = ctypeptr(*m);
-	fprintf(f, "*(%s)(((unsigned char*)&__alef_t%d)+%d) = ", v, tmp, (*m)->offset);
-	cexpr(f, n);
-	fputs("; ", f);
+	/* the blob is raw bytes: each element is stored by memcpy, which
+	 * also tells the C compiler the blob is being written */
+	if(acctype(*m)) {
+		fprintf(f, "__alef_st%d(((unsigned char*)&__alef_t%d)+%d, ",
+			accessid(*m), tmp, (*m)->offset);
+		cexpr(f, n);
+		fputs("); ", f);
+	} else {
+		v = ctypeptr(*m);
+		fprintf(f, "*(%s)(((unsigned char*)&__alef_t%d)+%d) = ", v, tmp, (*m)->offset);
+		cexpr(f, n);
+		fputs("; ", f);
+	}
 	*m = (*m)->member;
 }
 
@@ -1206,6 +1227,205 @@ stmtexprval(Node *n)
 }
 
 /*
+ * Memory access and C's aliasing rules.
+ *
+ * Alef memory is bytes at offsets: an aggregate is a byte blob, a
+ * member is `*(T*)((unsigned char*)&base + off)`, and a variable is
+ * read at a type other than its declared one when the front end
+ * retypes it in place (a member at offset 0). C forbids reading or
+ * writing an object through an lvalue of an unrelated type (C99
+ * 6.5p7), and an optimizing compiler relies on that: such code is
+ * miscompiled. So every such access goes through memcpy, which may
+ * copy any object's bytes: a read is __alef_ldN(address), a write
+ * __alef_stN(address, value), one pair of static inline functions
+ * per C type (accessid()). A compiler turns a fixed-size memcpy into
+ * a plain load or store.
+ *
+ * Where the access is an lvalue being read and written (`x op= y`,
+ * `x++`), crmw() reads it into a temporary, runs the operation on the
+ * temporary and writes it back: while it does, cexpr() prints the
+ * temporary's name for that node (subst/substname).
+ */
+static Node	*subst;
+static char	*substname;
+/* an expression statement, whose value is unused: a statement
+ * expression emitted for it does not end on its value */
+static Node	*voidctx;
+static char	**acctypes;	/* ctypename() of each accessor's type */
+static char	**accdecls;	/* the name to declare it with */
+static int	nacctypes;
+
+/* The accessor pair for type t, created on first use: its number. */
+static int
+accessid(Type *t)
+{
+	char *tn, *decl, *star;
+	char **na;
+	int i, k;
+
+	tn = ctypename(t);
+	for(i = 0; i < nacctypes; i++)
+		if(strcmp(acctypes[i], tn) == 0)
+			return i;
+	na = realloc(acctypes, (nacctypes + 1) * sizeof acctypes[0]);
+	if(na == nil)
+		fatal("out of memory");
+	acctypes = na;
+	na = realloc(accdecls, (nacctypes + 1) * sizeof accdecls[0]);
+	if(na == nil)
+		fatal("out of memory");
+	accdecls = na;
+	acctypes[nacctypes] = strdup(tn);
+	if(acctypes[nacctypes] == nil)
+		fatal("out of memory");
+	i = nacctypes++;
+	decl = tn;
+	if(strchr(tn, '(') != nil) {
+		/* a function pointer (`int(*)()`): name it with a typedef,
+		 * the name going after the declarator's stars */
+		star = strstr(tn, "(*");
+		k = (int)(star - tn) + 1;
+		while(tn[k] == '*')
+			k++;
+		fprintf(hout, "typedef %.*s__alef_at%d%s;\n", k, tn, i, tn + k);
+		decl = smprint("__alef_at%d", i);
+	}
+	accdecls[i] = decl;
+	fprintf(hout, "static inline ALEF_MAYBE_UNUSED %s __alef_ld%d(const void *p) "
+		"{ %s v; memcpy(&v, p, sizeof v); return v; }\n", decl, i, decl);
+	fprintf(hout, "static inline ALEF_MAYBE_UNUSED %s __alef_st%d(void *p, %s v) "
+		"{ memcpy(p, &v, sizeof v); return v; }\n", decl, i, decl);
+	return i;
+}
+
+/* Can a value of type t pass through an accessor (be returned by value)? */
+static int
+acctype(Type *t)
+{
+	char *tn;
+
+	if(t == nil || t->type == TARRAY || t->type == TFUNC || t->type == TVOID ||
+	   t->size <= 0)
+		return 0;
+	tn = ctypename(t);
+	/* va_list is an array type, which a function cannot return */
+	if(strcmp(tn, "va_list") == 0 || strchr(tn, '[') != nil)
+		return 0;
+	if(strchr(tn, '(') != nil && strstr(tn, "(*") == nil)
+		return 0;
+	return 1;
+}
+
+/*
+ * Is n an access to memory at a type C may not assume the memory has:
+ * a member (ODOT), an indirection (OIND), a variable read at another
+ * type? Those go through the accessors.
+ */
+static int
+punacc(Node *n)
+{
+	if(n == nil || n == subst)
+		return 0;
+	switch(n->type) {
+	case ONAME:
+		if(n->sym == nil || n->ti == nil || n->ti->t == n->t ||
+		   parcapindex(n->sym) >= 0)
+			return 0;
+		break;
+	case ODOT:
+	case OIND:
+		break;
+	default:
+		return 0;
+	}
+	return acctype(n->t);
+}
+
+static void caddr(FILE*, Node*);
+
+/* The address of the object n designates, as an expression. */
+static void
+cobjaddr(FILE *f, Node *n)
+{
+	if(punacc(n)) {
+		caddr(f, n);
+		return;
+	}
+	fputs("((unsigned char*)&(", f);
+	cexpr(f, n);
+	fputs("))", f);
+}
+
+/* The address a punacc() access reads or writes, as unsigned char*. */
+static void
+caddr(FILE *f, Node *n)
+{
+	switch(n->type) {
+	case ONAME:
+		fprintf(f, "((unsigned char*)&%s)", csym(n->sym->name));
+		break;
+	case ODOT:
+		fputs("(", f);
+		cobjaddr(f, n->left);
+		fprintf(f, "+%ld)", n->right != nil ? n->right->ival : 0L);
+		break;
+	default:	/* OIND */
+		fputs("((unsigned char*)(", f);
+		cexpr(f, n->left);
+		fputs("))", f);
+		break;
+	}
+}
+
+/* Read the punacc() access n. */
+static void
+cload(FILE *f, Node *n)
+{
+	fprintf(f, "__alef_ld%d(", accessid(n->t));
+	caddr(f, n);
+	fputc(')', f);
+}
+
+/*
+ * n reads and writes x (`x op= y`, `x++`): when x is a punacc()
+ * access, emit n on a temporary copy of x, written back after.
+ * Returns 0, emitting nothing, when x is a plain C lvalue.
+ *	({ unsigned char *a = &x; T v = ld(a); R r = <n on v>; st(a, v); r; })
+ */
+static int
+crmw(FILE *f, Node *n, Node *x)
+{
+	Node *savesubst;
+	char *savename;
+	int tmp, id, novalue;
+
+	if(!punacc(x))
+		return 0;
+	novalue = n == voidctx;
+	voidctx = nil;
+	id = accessid(x->t);
+	tmp = tmpcount++;
+	fprintf(f, "({ unsigned char *__alef_ap%d = ", tmp);
+	caddr(f, x);
+	fprintf(f, "; %s __alef_av%d = __alef_ld%d(__alef_ap%d); ",
+		accdecls[id], tmp, id, tmp);
+	if(!novalue)
+		fprintf(f, "%s __alef_ar%d = ", accdecls[accessid(n->t)], tmp);
+	savesubst = subst;
+	savename = substname;
+	subst = x;
+	substname = smprint("__alef_av%d", tmp);
+	cexpr(f, n);
+	subst = savesubst;
+	substname = savename;
+	fprintf(f, "; __alef_st%d(__alef_ap%d, __alef_av%d); ", id, tmp, tmp);
+	if(!novalue)
+		fprintf(f, "__alef_ar%d; ", tmp);
+	fputs("})", f);
+	return 1;
+}
+
+/*
  * `x op= y`. When x is narrower than int (byte, sint, usint), the front
  * end computes in the promoted type and wraps x in a conversion to it
  * (OADDEQ(OCONV(int, x), y)); that conversion is no C lvalue. Store the
@@ -1220,6 +1440,9 @@ ccompound(FILE *f, char *op, Node *n)
 	int tmp;
 
 	l = n->left;
+	if(l != nil && crmw(f, n, l->type == OCONV && l->left != nil && l->t != nil ?
+	   l->left : l))
+		return;
 	if(l == nil || l->type != OCONV || l->left == nil || l->t == nil) {
 		/* cbinop(): it also knows pointer operands, whose offsets
 		 * the front end has already scaled to bytes */
@@ -1244,6 +1467,10 @@ cexpr(FILE *f, Node *n)
 
 	if(n == nil)
 		return;
+	if(n == subst) {	/* crmw()'s temporary */
+		fputs(substname, f);
+		return;
+	}
 
 	l = n->left;
 	r = n->right;
@@ -1278,6 +1505,10 @@ cexpr(FILE *f, Node *n)
 				parcaps.id, ci);
 			break;
 		}
+		if(punacc(n)) {
+			cload(f, n);
+			break;
+		}
 		if(n->ti && n->ti->t != n->t) {
 			fprintf(f, "(*(%s)&%s)", ctypeptr(n->t), csym(n->sym->name));
 			break;
@@ -1306,6 +1537,10 @@ cexpr(FILE *f, Node *n)
 		 * Non-lvalue member select left by tydot (offset in right):
 		 * *(T*)((char*)&base + off) — polyshape ptr/sig accesses.
 		 */
+		if(punacc(n)) {
+			cload(f, n);
+			break;
+		}
 		fprintf(f, "(*(%s)((unsigned char*)&(", ctypename(at(TIND, n->t)));
 		cexpr(f, l);
 		fprintf(f, ")+%ld))", n->right != nil ? n->right->ival : 0L);
@@ -1358,7 +1593,12 @@ cexpr(FILE *f, Node *n)
 			fputs("))", f);
 		} else if(l->t->type == TARRAY)
 			cexpr(f, l); /* arrays already decay to a pointer */
-		else {
+		else if(punacc(l)) {
+			/* the address, not an access: no memcpy */
+			fprintf(f, "((%s)", ctypeptr(l->t));
+			caddr(f, l);
+			fputc(')', f);
+		} else {
 			fputs("(&", f);
 			cexpr(f, l);
 			fputc(')', f);
@@ -1376,6 +1616,10 @@ cexpr(FILE *f, Node *n)
 			fprintf(f, "((%s)(", ctypeptr(n->t));
 			cexpr(f, l);
 			fputs("))", f);
+			break;
+		}
+		if(punacc(n)) {
+			cload(f, n);
 			break;
 		}
 		fprintf(f, "(*(%s)(", ctypeptr(n->t));
@@ -1520,6 +1764,15 @@ cexpr(FILE *f, Node *n)
 			needrt = 1;
 		if(cproccall(f, n))
 			break;
+		/* `alloc` reserves zeroed storage (the reference manual):
+		 * the front end's allocnode call becomes calloc(1, size) */
+		if(l->type == ONAME && allocnode != nil && l->sym == allocnode->sym &&
+		   r != nil && r->type != OLIST) {
+			fputs("calloc(1, ", f);
+			cexpr(f, r);
+			fputc(')', f);
+			break;
+		}
 		if(l->type == OIND) {
 			fputs("(*", f);
 			cexpr(f, l->left);
@@ -1632,8 +1885,10 @@ cexpr(FILE *f, Node *n)
 			 * chain.
 			 */
 			char *tn, *savereg;
-			int tmp;
+			int tmp, novalue;
 
+			novalue = n == voidctx;
+			voidctx = nil;
 			tn = ctypename(n->t);
 			tmp = tmpcount++;
 			fprintf(f, "({ %s __alef_v%d = (", tn, tmp);
@@ -1651,7 +1906,18 @@ cexpr(FILE *f, Node *n)
 			 */
 			cilist(f, l->left);
 			currreg = savereg;
-			fprintf(f, "__alef_v%d; })", tmp);
+			if(novalue)
+				fputs("})", f);
+			else
+				fprintf(f, "__alef_v%d; })", tmp);
+			break;
+		}
+		if(punacc(l)) {
+			fprintf(f, "__alef_st%d(", accessid(l->t));
+			caddr(f, l);
+			fputs(", ", f);
+			cexpr(f, r);
+			fputc(')', f);
 			break;
 		}
 		fputc('(', f);
@@ -1700,24 +1966,32 @@ cexpr(FILE *f, Node *n)
 
 	case OPINC:
 		completepointee(l->t);
+		if(crmw(f, n, l))
+			break;
 		fputc('(', f);
 		cexpr(f, l);
 		fputs(")++", f);
 		break;
 	case OPDEC:
 		completepointee(l->t);
+		if(crmw(f, n, l))
+			break;
 		fputc('(', f);
 		cexpr(f, l);
 		fputs(")--", f);
 		break;
 	case OEINC:
 		completepointee(l->t);
+		if(crmw(f, n, l))
+			break;
 		fputs("(++", f);
 		cexpr(f, l);
 		fputc(')', f);
 		break;
 	case OEDEC:
 		completepointee(l->t);
+		if(crmw(f, n, l))
+			break;
 		fputs("(--", f);
 		cexpr(f, l);
 		fputc(')', f);
@@ -2014,6 +2288,49 @@ clabel(char *name)
 	return name;
 }
 
+/*
+ * A condition (if, while, for, do-while). cexpr() parenthesizes every
+ * binary expression, so `a == b` as a condition would read
+ * `if((a==b))`, which compilers flag as a possible mistyped `=`. For
+ * an equality test the outer pair is dropped; any other expression
+ * (an assignment above all) keeps it.
+ */
+static void
+ccond(FILE *f, Node *n)
+{
+	char *buf;
+	size_t len, i;
+	int depth;
+	FILE *m;
+
+	if(n == nil || (n->type != OEQ && n->type != ONEQ)) {
+		cexpr(f, n);
+		return;
+	}
+	buf = nil;
+	len = 0;
+	m = open_memstream(&buf, &len);
+	if(m == nil) {
+		cexpr(f, n);
+		return;
+	}
+	cexpr(m, n);
+	fclose(m);
+	/* drop the first '(' only if it is closed by the last ')' */
+	depth = 0;
+	for(i = 0; i < len; i++) {
+		if(buf[i] == '(')
+			depth++;
+		else if(buf[i] == ')' && --depth == 0)
+			break;
+	}
+	if(len >= 2 && buf[0] == '(' && i == len - 1)
+		fwrite(buf + 1, 1, len - 2, f);
+	else
+		fwrite(buf, 1, len, f);
+	free(buf);
+}
+
 static void
 cstmnt(FILE *f, Node *n)
 {
@@ -2099,7 +2416,7 @@ cstmnt(FILE *f, Node *n)
 
 	case OIF:
 		fputs("if(", f);
-		cexpr(f, l);
+		ccond(f, l);
 		fputs(") {\n", f);
 		if(r && r->type == OELSE) {
 			cstmnt(f, r->left);
@@ -2123,7 +2440,7 @@ cstmnt(FILE *f, Node *n)
 			cexpr(f, clauses->type == OLIST ? clauses->left : clauses);
 		fputs("; ", f);
 		if(rest)
-			cexpr(f, rest->left);
+			ccond(f, rest->left);
 		fputs("; ", f);
 		if(rest)
 			cexpr(f, rest->right);
@@ -2138,7 +2455,7 @@ cstmnt(FILE *f, Node *n)
 	case OWHILE:
 		id = compbegin(1);
 		fputs("while(", f);
-		cexpr(f, l);
+		ccond(f, l);
 		fputs(") {\n", f);
 		cstmnt(f, r);
 		complabels(f, id, 1);
@@ -2153,7 +2470,7 @@ cstmnt(FILE *f, Node *n)
 		cstmnt(f, r);
 		complabels(f, id, 1);
 		fputs("} while(", f);
-		cexpr(f, l);
+		ccond(f, l);
 		fputs(");\n", f);
 		complabels(f, id, 0);
 		compend();
@@ -2358,7 +2675,9 @@ cstmnt(FILE *f, Node *n)
 		break;
 
 	default:
+		voidctx = n;
 		cexpr(f, n);
+		voidctx = nil;
 		fputs(";\n", f);
 		break;
 	}
@@ -2431,6 +2750,56 @@ cparams(FILE *f, Node *n, int *first)
 		return;
 	}
 	cvardecl(f, n->t, csym(n->sym->name));
+}
+
+/* cparams() without the names: a function type's parameter types */
+static void
+cabsparams(FILE *f, Node *n, int *first)
+{
+	if(n == nil)
+		return;
+	if(n->type == OLIST) {
+		cabsparams(f, n->left, first);
+		cabsparams(f, n->right, first);
+		return;
+	}
+	if(n->type != OVARARG && (n->t == nil || n->t->type == TVOID))
+		return;
+	if(!*first)
+		fputc(',', f);
+	*first = 0;
+	if(n->type == OVARARG)
+		fputs("...", f);
+	else
+		fputs(ctypename(n->t), f);
+}
+
+/*
+ * The parameter list of function type fn, for a function pointer's
+ * type: `int, char*`, `void` for none. A function type with no
+ * parameter information keeps the empty list.
+ */
+static char*
+cfnparams(Type *fn)
+{
+	char *buf;
+	size_t len;
+	FILE *pf;
+	int first;
+
+	if(fn == nil || fn->proto == nil)
+		return "";
+	buf = nil;
+	len = 0;
+	pf = open_memstream(&buf, &len);
+	if(pf == nil)
+		return "";
+	first = 1;
+	cabsparams(pf, fn->proto->left, &first);
+	if(first)
+		fputs("void", pf);
+	fclose(pf);
+	return buf;
 }
 
 /*
@@ -3038,10 +3407,12 @@ cemit_func(Node *name, Node *body)
 		/* `intern`/`static` functions stay file-local (glibc's
 		 * `static __inline __bswap_16` from <stdlib.h> in two units) */
 		/* A static function a header defines (`static __inline
-		 * __bswap_16` from glibc's <stdlib.h>) stays `static inline`:
-		 * unused in most units, and C does not warn about those. */
+		 * __bswap_16` from glibc's <stdlib.h>) stays `static inline`.
+		 * It is unused in most units, and now sits in the .c file
+		 * rather than in a header, where a compiler may warn that
+		 * it is unused: hence ALEF_MAYBE_UNUSED. */
 		if(!ismain && fn->ti != nil && fn->ti->class == Internal)
-			fputs(inbase ? "static " : "static inline ", fout);
+			fputs(inbase ? "static " : "static inline ALEF_MAYBE_UNUSED ", fout);
 		if(wrapped) {
 			b = buf;
 			while(stars-- > 0)
@@ -3075,7 +3446,7 @@ cemit_func(Node *name, Node *body)
 			fputs("int main(int argc, char **argv) { "
 				"__alef_main(argc, (unsigned char**)argv); terminate(0); return 0; }\n\n", fout);
 		else
-			fputs("void main(void) { __alef_main(); terminate(0); }\n\n", fout);
+			fputs("int main(void) { __alef_main(); terminate(0); return 0; }\n\n", fout);
 	}
 }
 
@@ -3111,6 +3482,7 @@ cemit_finish(char *path)
 		if(!p->defined && p->proto != nil)
 			fputs(p->proto, tout);
 	fflush(tout);
+	fflush(hout);
 	fflush(fout);
 	fflush(pout);
 
@@ -3160,36 +3532,31 @@ cemit_finish(char *path)
 	 */
 	fputs("#if defined(__GNUC__) || defined(__clang__)\n"
 		"#pragma GCC diagnostic ignored \"-Wpointer-sign\"\n"
-		"#define ALEF_MAYBE_UNUSED __attribute__((unused))\n"
-		"#else\n"
-		"#define ALEF_MAYBE_UNUSED\n"
 		"#endif\n"
+		/* attributes by feature test, not by compiler: each one
+		 * expands to nothing where the compiler lacks it */
 		"#if defined(__has_attribute)\n"
+		"#if __has_attribute(unused)\n"
+		"#define ALEF_MAYBE_UNUSED __attribute__((unused))\n"
+		"#endif\n"
 		"#if __has_attribute(musttail)\n"
 		"#define ALEF_MUSTTAIL __attribute__((musttail))\n"
 		"#endif\n"
 		"#endif\n"
+		"#ifndef ALEF_MAYBE_UNUSED\n"
+		"#define ALEF_MAYBE_UNUSED\n"
+		"#endif\n"
 		"#ifndef ALEF_MUSTTAIL\n"
 		"#define ALEF_MUSTTAIL\n"
-		/*
-		 * GCC before 15 has no musttail: a become call is then an
-		 * ordinary call, and at -O0 a long become chain overflows the
-		 * stack. Turning on GCC's sibling-call pass makes those tail
-		 * calls jumps, so become keeps its constant stack space. It
-		 * needs some optimization (O1); strict aliasing stays off,
-		 * because the emitted code reads `...` slots stored as
-		 * long long through other pointer types.
-		 */
-		"#if defined(__GNUC__) && !defined(__clang__) && !defined(__OPTIMIZE__)\n"
-		"#pragma GCC optimize(\"O1\", \"optimize-sibling-calls\", \"no-strict-aliasing\")\n"
-		"#endif\n"
 		"#endif\n\n", out);
 	fwrite(tbuf, 1, tbufsz, out);
+	fwrite(hbuf, 1, hbufsz, out);
 	cstrdata(out);
 	fwrite(fbuf, 1, fbufsz, out);
 	fwrite(pbuf, 1, pbufsz, out);
 	fclose(out);
 	fclose(tout);
+	fclose(hout);
 	fclose(fout);
 	fclose(pout);
 }
