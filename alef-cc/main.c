@@ -232,6 +232,12 @@ ccmain(int argc, char *argv[])
 			"__AVX512VL__", "__FMA__", "__FMA4__", "__XOP__",
 			"__F16C__", "__AES__", "__PCLMUL__", "__SHA__",
 			"__RDRND__", "__RDSEED__", "__CRC32__",
+			/* with FMA, cpp also says fma() is fast: libm's log/
+			 * log2/pow then call __builtin_fma, absent here */
+			"__FP_FAST_FMA", "__FP_FAST_FMAF", "__FP_FAST_FMAL",
+			"__FP_FAST_FMAF32", "__FP_FAST_FMAF64",
+			"__FP_FAST_FMAF32x", "__FP_FAST_FMAF64x",
+			"__FP_FAST_FMAF128",
 		};
 		int k;
 
