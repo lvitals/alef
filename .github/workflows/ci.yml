@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: build + test (${{ matrix.cc }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    env:
+      CC: ${{ matrix.cc }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang bison binutils qemu-user
+
+      - name: Build
+        run: make -j"$(nproc)" CC="$CC"
+
+      - name: Test
+        run: make -j"$(nproc)" CC="$CC" test
+
+      - name: Self-host test
+        run: make -j"$(nproc)" CC="$CC" test-selfhost
+
+      - name: Smoke test (amd64 and Z80/CP/M)
+        run: |
+          build/alefc -6 -o hello samples/01_hello.l && ./hello
+          make build/cpm
+          build/alefc --target=z80-cpm -o HELLO.COM samples/01_hello.l
+          build/cpm HELLO.COM
+
+  sanitizers:
+    name: valgrind + tsan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bison binutils valgrind
+
+      - name: Build
+        run: make -j"$(nproc)"
+
+      - name: Valgrind
+        run: make -j"$(nproc)" valgrind
+
+      - name: Thread sanitizer
+        run: make -j"$(nproc)" test-tsan
