@@ -45,7 +45,7 @@ Os resultados principais são:
 | `build/alef-cc` | o compilador propriamente dito (front-end, IR, back-ends) |
 | `build/alef-as` | o assembler dirigido por tabelas |
 | `build/alef-ld` | o linker |
-| `build/cpm` | um emulador de Z80 com um pequeno CP/M, para executar programas Z80 |
+| `build/cpm` | um emulador de Z80 com um pequeno CP/M, para executar programas Z80 (gerado por `make test` ou `make build/cpm`) |
 
 ## 3. Testar
 
@@ -173,6 +173,7 @@ z280-bare  z280-cpm  z80-bare  z80-cpm
 ### Um programa Alef num Z80 sob CP/M
 
 ```sh
+make build/cpm
 build/alefc --target=z80-cpm -o HELLO.COM samples/01_hello.l
 build/cpm HELLO.COM
 ```

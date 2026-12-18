@@ -1,5 +1,7 @@
 # Alef — a native, retargetable compiler toolchain
 
+[![CI](https://github.com/lvitals/alef/actions/workflows/ci.yml/badge.svg)](https://github.com/lvitals/alef/actions/workflows/ci.yml)
+
 *[Leia em português](README.pt-BR.md)*
 
 This repository contains a complete compiler toolchain for
@@ -72,6 +74,7 @@ make -j$(nproc) test            # run every test suite
 
 build/alefc -6 -o hello samples/01_hello.l && ./hello          # native amd64
 build/alefc --target=z80-cpm -o HELLO.COM samples/01_hello.l   # a Z80 under CP/M
+make build/cpm                                                 # build the CP/M emulator
 build/cpm HELLO.COM                                            # run it in the emulator
 ```
 

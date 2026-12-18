@@ -1,5 +1,7 @@
 # Alef — uma toolchain de compilação nativa e redirecionável
 
+[![CI](https://github.com/lvitals/alef/actions/workflows/ci.yml/badge.svg)](https://github.com/lvitals/alef/actions/workflows/ci.yml)
+
 *[Read in English](README.md)*
 
 Este repositório contém uma toolchain de compilação completa para
@@ -74,6 +76,7 @@ make -j$(nproc) test            # executar todas as suítes de teste
 
 build/alefc -6 -o hello samples/01_hello.l && ./hello          # amd64 nativo
 build/alefc --target=z80-cpm -o HELLO.COM samples/01_hello.l   # um Z80 sob CP/M
+make build/cpm                                                 # compilar o emulador CP/M
 build/cpm HELLO.COM                                            # executar no emulador
 ```
 
