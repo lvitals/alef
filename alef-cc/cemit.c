@@ -3171,6 +3171,18 @@ cemit_finish(char *path)
 		"#endif\n"
 		"#ifndef ALEF_MUSTTAIL\n"
 		"#define ALEF_MUSTTAIL\n"
+		/*
+		 * GCC before 15 has no musttail: a become call is then an
+		 * ordinary call, and at -O0 a long become chain overflows the
+		 * stack. Turning on GCC's sibling-call pass makes those tail
+		 * calls jumps, so become keeps its constant stack space. It
+		 * needs some optimization (O1); strict aliasing stays off,
+		 * because the emitted code reads `...` slots stored as
+		 * long long through other pointer types.
+		 */
+		"#if defined(__GNUC__) && !defined(__clang__) && !defined(__OPTIMIZE__)\n"
+		"#pragma GCC optimize(\"O1\", \"optimize-sibling-calls\", \"no-strict-aliasing\")\n"
+		"#endif\n"
 		"#endif\n\n", out);
 	fwrite(tbuf, 1, tbufsz, out);
 	cstrdata(out);

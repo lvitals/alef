@@ -22,13 +22,13 @@ jobs:
     env:
       CC: ${{ matrix.cc }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential clang bison binutils qemu-user
+            build-essential clang libclang-rt-dev bison binutils qemu-user
 
       - name: Build
         run: make -j"$(nproc)" CC="$CC"
@@ -52,7 +52,7 @@ jobs:
     timeout-minutes: 120
     if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install dependencies
         run: |

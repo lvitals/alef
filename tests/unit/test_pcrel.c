@@ -435,6 +435,7 @@ main(void)
 			"int (*pf)(void) = f;\n"
 			"int main(void){ printf(\"%p %d %d\\n\", (void*)&g, *pg, pf()); return 0; }\n";
 		char out1[256], out2[256];
+		int noaslr = getenv("ALEF_TEST_NO_ASLR") != NULL;
 		FILE *f = fopen(csrc, "w");
 		int nabs;
 
@@ -447,7 +448,9 @@ main(void)
 			"-pie program runs twice");
 		expect(strstr(out1, " 7 1\n") != NULL && strstr(out2, " 7 1\n") != NULL,
 			"relocated data pointers are right");
-		expect(strcmp(out1, out2) != 0, "load address differs between runs (ASLR)");
+		/* valgrind loads every program at the same address: there the
+		 * Makefile's valgrind target sets ALEF_TEST_NO_ASLR. */
+		expect(noaslr || strcmp(out1, out2) != 0, "load address differs between runs (ASLR)");
 		expect(cclink("-no-pie") == 0 && elftype() == 2, "same object linked -no-pie is ET_EXEC");
 		expect(cclink("") == 0 && elftype() == 3, "no link flag: PIE by default");
 		expect(cclink("-static-pie") == 0 && elftype() == 3 && !hasinterp(),
@@ -456,7 +459,7 @@ main(void)
 		expect(runout(out1, sizeof out1) && runout(out2, sizeof out2) &&
 			strstr(out1, " 7 1\n") != NULL && strstr(out2, " 7 1\n") != NULL,
 			"-static-pie runs, data pointers relocated by its own start code");
-		expect(strcmp(out1, out2) != 0, "-static-pie load address differs between runs");
+		expect(noaslr || strcmp(out1, out2) != 0, "-static-pie load address differs between runs");
 		expect(compile("-fno-pie") == 0 && cclink("-pie") != 0, "-pie refuses an object without -fPIE");
 		unlink(csrc);
 	}

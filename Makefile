@@ -1195,7 +1195,17 @@ test: $(TESTBINS) $(TEST_ALWAYS) $(TEST_SELECTED)
 # ordinary link from under a second into over two minutes. Skipping it
 # by name keeps this target's own signal (alefc/alef-cc/alef-as/alef-ld
 # only) fast and free of noise from a tool this project has no way to
-# fix anyway.
+# fix anyway. The host C compiler (`cc`, `gcc`, `clang`) is skipped for
+# the same reason: test_shared links libraries with it, and Ubuntu's GCC
+# 13 cc1 alone reports "uninitialised value" errors from its own
+# register allocator; skipping the driver leaves cc1, as and ld
+# untraced too.
+#
+# ALEF_TEST_SKIP_OVERFLOW=1: test_task_runtime's deliberate guard-page
+# overflow is a SIGSEGV valgrind cannot let the program recover from
+# (valgrind-runtime sets it too). ALEF_TEST_NO_ASLR=1: valgrind loads
+# every program at the same address, so test_pcrel cannot see ASLR
+# move a PIE.
 #
 # `DEBUGINFOD_TIMEOUT=3`: real, confirmed cascading failure, unrelated
 # to anything this project's own compiler does - valgrind's startup
@@ -1227,13 +1237,13 @@ test: $(TESTBINS) $(TEST_ALWAYS) $(TEST_SELECTED)
 # target's own startup genuinely needs, while bounding the worst case
 # to a small fraction of ALEFC_TIMEOUT instead of consuming the whole
 # budget outright.
-VALGRIND := env DEBUGINFOD_TIMEOUT=3 valgrind --quiet --error-exitcode=97 --leak-check=no --track-origins=yes --trace-children=yes --trace-children-skip=*/ldconfig
+VALGRIND := env DEBUGINFOD_TIMEOUT=3 valgrind --quiet --error-exitcode=97 --leak-check=no --track-origins=yes --trace-children=yes --trace-children-skip=*/ldconfig,*/cc,*/gcc,*/clang
 
-valgrind: $(TESTBINS) $(BOOTSTRAP_ALEFC) $(BUILDDIR)/alef-ld
+valgrind: $(TESTBINS) $(BOOTSTRAP_ALEFC) $(BUILDDIR)/alef-ld $(HOSTEDRT) $(TOOLSBUILD)/run_native_tests $(TOOLSBUILD)/run_native_diag_tests $(TOOLSBUILD)/run_object_tests $(TOOLSBUILD)/run_link_tests
 	@status=0; \
 	for bin in $(TESTBINS); do \
 		echo "-- $$bin"; \
-		$(VALGRIND) "$$bin" || status=1; \
+		ALEF_TEST_SKIP_OVERFLOW=1 ALEF_TEST_NO_ASLR=1 $(VALGRIND) "$$bin" || status=1; \
 	done; \
 	printf '#!/bin/sh\nexec $(VALGRIND) %s "$$@"\n' "$(abspath $(BOOTSTRAP_ALEFC))" > $(BUILDDIR)/alefc-valgrind; \
 	chmod +x $(BUILDDIR)/alefc-valgrind; \

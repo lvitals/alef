@@ -1,13 +1,15 @@
 /*
  * alefc, compiling against the HOST's glibc headers (not the Alef libc):
- * glibc's <sys/cdefs.h> does
+ * glibc's <sys/cdefs.h> erases __attribute__ for compilers it does not
+ * recognize:
  *	#if !(defined __GNUC__ || defined __clang__ || defined __TINYC__)
  *	# define __attribute__(xyz)	(ignore)
- * which would erase every __attribute__((packed/aligned/...)) the
- * compiler understands. __TINYC__ is defined only while that one header
- * is read (its sole use of the macro), then removed again - nothing else
- * sees it. alef-cc adds this directory only when host headers are used.
+ * (older releases, such as glibc 2.39, test only __GNUC__). That would
+ * drop every __attribute__((packed/aligned/constructor/...)) this
+ * compiler understands. alef-cc handles __attribute__ itself, so once
+ * the header is read the macro is removed again: __attribute__ is the
+ * keyword once more, whatever the glibc version. alef-cc adds this
+ * directory only when host headers are used.
  */
-#define __TINYC__ 1
 #include_next <sys/cdefs.h>
-#undef __TINYC__
+#undef __attribute__
