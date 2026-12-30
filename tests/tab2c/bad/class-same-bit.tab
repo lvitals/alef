@@ -1,0 +1,5 @@
+; expect: 4: error: class 'more' has the bit of class 'base'
+.ARCH t
+.INCLUDE ../base.tab
+.CLASS more=0x1
+.INSTR nop = 00

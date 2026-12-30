@@ -388,7 +388,11 @@ foldop_(Node *n)
 		break;
 
 	case ORSH:
-		n->ival = (ulong)li >> ri;
+		/* arithmetic on a signed type, as the backends shift it */
+		if(n->t != nil && ((1<<n->t->type) & MUNSIGNED) == 0)
+			n->ival = li >> ri;
+		else
+			n->ival = (ulong)li >> ri;
 		break;
 
 	case OALSH:	

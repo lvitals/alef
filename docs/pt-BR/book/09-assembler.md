@@ -11,39 +11,38 @@ O `alef-as` transforma texto assembly num objeto `Obj6` (Capítulo 10). É peque
 | `alef-as/asmlib.c` | A mesma maquinaria como biblioteca. |
 | `<arch>.tab.h` gerado | A tabela compilada pelo `tab2c`. |
 
-O codificador implementa os dois estilos de codificação da tabela (`bytes`, `fields`) e nada mais. Não contém nome de arquitetura; o único *código* específico de arquitetura que guarda é o embaralhamento fixo de bits de imediato dos formatos S/B/U/J do RISC-V (Seção 9.4), que é propriedade dos nomes de formato, não de nenhuma instrução isolada.
+O codificador implementa os dois estilos de codificação da tabela (`bytes`, `fields`) e nada mais. O que ele sabe de um processador além da tabela é pouco: como se montam um prefixo REX e um byte ModRM, os nomes AT&T das subtrações e divisões x87 (Seção 9.2) e qual relocação do `Obj6` corresponde a cada nome de relocation da tabela.
 
 ## 9.2 Linguagem-fonte
 
 **Instruções.** Uma por linha: `[rótulo:] [mnemônico operando, operando, …]` ou uma diretiva. Comentários começam com `;`, `#` ou `//` conforme a convenção da arquitetura. O texto-fonte é convertido para minúsculas antes da busca, então mnemônicos e nomes de registradores não distinguem maiúsculas.
 
+Um operando de memória x86-64 é `[base]`, `[base+desl]` ou `[base+índice*escala+desl]`, com escala 1, 2, 4 ou 8 e qualquer índice menos `rsp`.
+
 **Diretivas.** `.text`, `.data`, `.bss`, `.globl nome`, `.byte`, `.ascii`, `.zero`/`.space`/`.skip`, `.align`/`.p2align` e as diretivas GAS de que o assembly da biblioteca C precisa; comentários, rótulos locais e os prefixos que o GAS usa são aceitos. `.bss` tem seu próprio espaço de deslocamentos `Obj6Bss` e registra apenas o tamanho em memória no cabeçalho do objeto, sem bytes de payload. O linker alinha cada região BSS a uma página e a zera na imagem final. **A visibilidade de símbolo é local por padrão**: um rótulo só é exportado após `.globl`; um `main:` sem `.globl` faz o linker reportar "no `main` symbol found".
 
 **Operandos.** Registradores, imediatos (expressões constantes), rótulos e referências de memória `[base + índice*escala + desl]` (estilo Intel, para o texto emitido pelo compilador) ou `desl(base,índice,escala)` (estilo AT&T, usado pelo assembly inline e pelos arquivos assembly da biblioteca C, junto com `%reg`, `$imm`, overrides de segmento `%fs:`, `%st(N)`, `%ah`/`%ch` e sufixos de tamanho). O byte SIB é gerado sempre que o registrador-base é `rsp`/`r12` (codificação 4), onde o ModRM sozinho não consegue expressá-lo. Saltos e chamadas indiretos, endereçamento RIP-relativo e expressões constantes no estilo GAS são suportados.
 
-**Busca de instruções.** Todos os registros de um mnemônico são tentados na ordem da tabela; vence o primeiro cujo padrão `ARGS` casa — então um padrão mais específico (que exige um imediato) deve preceder um mais geral.
+**Busca de instruções.** Todos os registros de um mnemônico são tentados na ordem da tabela; vence o primeiro cujos operandos casam — então um padrão mais específico (que exige um imediato) deve preceder um mais geral.
+
+**x87 na sintaxe AT&T.** O fonte AT&T troca os nomes de `fsub`/`fsubr` e de `fdiv`/`fdivr` quando o destino é `st(i)`: `fsub %st,%st(1)` é o `fsubr st(1),st` da Intel. É um erro antigo do assembler original que o GNU `as` mantém e do qual os `.s` da biblioteca C dependem; o `alef-as` também o mantém, nas linhas AT&T e nas formas sem operando (`fsubrp`).
 
 ## 9.3 Duas passadas e relocações
 
 O codificador atribui a cada rótulo um deslocamento numa primeira passada sobre o array de instruções, usando formas de tamanho fixo para desvios cujo alvo ainda não é conhecido, e codifica numa segunda passada com todos os deslocamentos de rótulos conhecidos. Uma referência a símbolo não definido no arquivo:
 
-* num desvio ou chamada (tokens `cb`/`cd`) vira uma relocação do tipo declarado no registro (para x86-64 `RelPC32`, do tipo `R_X86_64_PC32`);
+* num desvio ou chamada (um operando `rel8`/`rel32`) vira uma relocação do tipo declarado no registro (para x86-64 `RelPC32`, do tipo `R_X86_64_PC32`);
 * num imediato que nomeia um rótulo (`mov reg64, imm64` carregando um *endereço*) sempre vira uma relocação absoluta (`RelAbs64`), **mesmo para um símbolo definido no mesmo arquivo**, porque um endereço absoluto só é conhecido depois que o linker posiciona as seções.
 
 O placeholder de relocação escrito no fluxo de instruções é zero; esse é o contrato com o linker (Capítulo 10) e é verificado ao comparar objetos.
 
-No estilo `fields` do RISC-V, o codificador percorre os campos do formato do registro (`walkfields()`), preenche campos literais e campos ligados a operandos (`%N`) e aplica o embaralhamento abaixo. Um rótulo como operando de um campo imediato puro é aceito, gerando as relocações pareadas `HI20`/`LO12`.
+No estilo `fields` do RISC-V, o codificador percorre os campos do formato do registro (`walkfields()`), preenche os constantes e dá aos campos de cada operando os seus bits do valor. Um rótulo do arquivo, como destino de um desvio, é uma distância; qualquer outro símbolo é 0 mais a relocação que o registro nomeia, e a segunda instrução de um par `auipc` tem a que `next=` diz (Seção 8.6).
 
-## 9.4 Os embaralhamentos fixos de bits
+## 9.4 Imediatos espalhados
 
-O RISC-V espalha os bits de um imediato pela palavra da instrução num padrão específico de cada formato, que a tabela não descreve:
+O RISC-V espalha os bits de um imediato pela palavra da instrução num padrão próprio de cada formato. A tabela o descreve, na notação do manual (Seção 8.8.2): um desvio tem `imm[12|10:5]` no alto da palavra e `imm[4:1|11]` perto do fim; `jal` tem `imm[20|10:1|11|19:12]`. `isa_field_bits()` (`isa/roles.c`) junta os bits de um campo.
 
-* **Tipo S**: `imm[11:5]` → `imm_hi`, `imm[4:0]` → `imm_lo` (divisão simples).
-* **Tipo B** (desvios): `imm[12|10:5]` → `imm_hi`, `imm[4:1|11]` → `imm_lo`.
-* **Tipo J** (`jal`): `imm[20|10:1|11|19:12]` → o campo único `imm`.
-* **Tipos U, I, R**: campos contíguos, sem embaralhamento.
-
-São conferidos contra a especificação publicada bit a bit e por execução real de desvios tomados e não tomados (padrões de bits diferentes do mesmo embaralhamento) e de chamadas.
+O linker corrige os mesmos bits quando resolve uma relocação, com as funções de `objfmt/riscv_reloc.h`, já que não lê as tabelas. O teste de unidade `test_isa_fields` confere que os dois põem todo valor de todo formato no mesmo lugar.
 
 ## 9.5 Armadilhas de correção contra as quais o assembler se defende
 

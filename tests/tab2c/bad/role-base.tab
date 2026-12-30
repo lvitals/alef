@@ -1,0 +1,5 @@
+; expect: 4: error: .ROLE 'x': 'ix' is no register
+.ARCH t
+.INCLUDE ../base.tab
+.ROLE x mem base=ix
+.INSTR nop = 00

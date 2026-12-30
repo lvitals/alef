@@ -1,0 +1,4 @@
+; expect: 4: error: byte '00ddd100': no operand is called 'd'
+.ARCH t
+.INCLUDE ../base.tab
+.INSTR inc r:r8 = 00ddd100

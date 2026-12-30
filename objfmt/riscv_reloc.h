@@ -1,9 +1,7 @@
 /*
- * RISC-V instruction-field encode/patch helpers shared by alef-as
- * (walkfields) and alef-ld (reloc patch). Header-only on purpose: both
- * tools already reach fmt/ via a relative #include, and a new .c would
- * force Makefile link-line churn for nothing beyond these handful of
- * pure bit operations.
+ * RISC-V instruction-field patch helpers of alef-ld. alef-as puts the
+ * same bits where isa/tables/riscv64.tab says (`imm[12|10:5]`);
+ * tests/unit/test_isa_fields.c checks that the two agree.
  *
  * Why these exist at all (the table-driven toolchain): RV64I has no
  * single "load this absolute address" opcode. Materializing a global's
@@ -11,9 +9,8 @@
  * across TWO instruction immediates, including the +0x800 rounding so a
  * negative lo12 still pairs with the matching hi20. RelAbs32/RelPC32/
  * RelAbs64 cannot represent "a slice of an absolute value in one insn
- * field"; RelRiscvHi20/Lo12I (objfmt/reloc.h) can, and these helpers are
- * the single place both the assembler and the linker agree on the
- * scramble/patch arithmetic.
+ * field"; RelRiscvHi20/Lo12I (objfmt/reloc.h) can, and these helpers do
+ * the arithmetic.
  */
 #ifndef ALEF_FMT_RISCV_RELOC_H
 #define ALEF_FMT_RISCV_RELOC_H

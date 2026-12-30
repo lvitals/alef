@@ -1,0 +1,5 @@
+; expect: 4: error: .ROLE 'x': a 'mem' needs base=<register>
+.ARCH t
+.INCLUDE ../base.tab
+.ROLE x mem bits=8
+.INSTR nop = 00

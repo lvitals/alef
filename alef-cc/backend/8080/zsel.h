@@ -123,7 +123,7 @@ static void cpu##_toplevelasm(const CompilationContext *c, const char *t)	\
 { zsel_toplevelasm(cpu##_hooks(), c, t); }				\
 const Backend cpu##_backend = {							\
 	archid, cpu##_irsupports, cpu##_irfunc, cpu##_irglobal, nil, cpu##_print,	\
-	cpu##_toplevelasm							\
+	cpu##_toplevelasm, 0							\
 }
 
 #endif

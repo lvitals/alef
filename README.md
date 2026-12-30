@@ -57,8 +57,8 @@ Highlights:
 * **An intermediate representation** (the Alef IR) shared by every native
   back-end, with a verifier.
 * **Machine descriptions as data** — instruction encodings live in
-  `isa/tables/*.tab`, compiled at build time; the assembler contains no
-  architecture-specific code.
+  `isa/tables/*.tab`, compiled at build time; the assembler
+  is driven by them.
 * **Its own assembler, object format, linker and ELF writer**; its own C
   library for cross targets (`alef/libc`, with musl as its reference design).
 * **`-fsanitize=undefined`**, compatible with clang's reports.

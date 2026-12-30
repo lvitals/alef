@@ -36,7 +36,7 @@ An object holds:
 
 ## 10.3 The linker `alef-ld`
 
-The linker is a separate binary (`alef-ld/link.c`, ~1700 lines) because it has its own `main`, colliding with the compiler's if linked in.
+The linker is a separate binary (`alef-ld/link.c`) because it has its own `main`, colliding with the compiler's if linked in.
 
 **Inputs.** Objects passed directly, and `ar(1)` archives — the system `ar` and `ranlib` are acceptable since packaging compiled objects is not code generation. Archive members with long names are read through the extended-name table (`/123` referring to the `//` table). Members remain pending and are selected by symbol: an unresolved relocation pulls the member that provides its global definition. The search repeats to a fixed point, so dependencies between members of the same archive are extracted as well; unreferenced members do not enter the image.
 

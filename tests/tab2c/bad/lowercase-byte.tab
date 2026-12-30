@@ -1,0 +1,4 @@
+; expect: 4: error: 'c9' is no byte
+.ARCH t
+.INCLUDE ../base.tab
+.INSTR ret = c9

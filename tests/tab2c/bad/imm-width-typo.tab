@@ -1,0 +1,4 @@
+; expect: 4: error: instruction 'add imm6': 'imm6' is not a whole number of bytes
+.ARCH t
+.INCLUDE ../base.tab
+.INSTR add n:imm6 = C6 n

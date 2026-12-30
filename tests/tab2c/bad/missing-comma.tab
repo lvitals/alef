@@ -1,0 +1,4 @@
+; expect: 4: error: instruction 'ld': a comma is missing before 's:r8'
+.ARCH t
+.INCLUDE ../base.tab
+.INSTR ld d:r8 s:r8 = 01dddsss

@@ -1,0 +1,6 @@
+; expect: 4: error: .EACH: group 2 does not have 2 values
+.ARCH t
+.INCLUDE ../base.tab
+.EACH cc,n  nz,000  c
+.INSTR ret {cc} = 11{n}000
+.END

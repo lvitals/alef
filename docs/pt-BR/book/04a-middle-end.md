@@ -43,6 +43,8 @@ foi feita para ser lida, de ponta a ponta, por um aluno numa tarde
 | `alef-cc/middle/ir.c` | Construtores (`ir_function_new`, `ir_emit`, `ir_load`, …) e o *dump* textual (`ir_dump`). |
 | `alef-cc/middle/lower.c` | **Redução (lowering)**: o único código que lê a AST e escreve IR. |
 | `alef-cc/middle/verify.c` | O **verificador**: confere que cada função está bem formada antes que um back-end a veja. |
+| `alef-cc/middle/inline.c` | *Inlining* das funções pequenas da unidade (só amd64). |
+| `alef-cc/middle/opt.c` | O otimizador da IR: dobra de constantes, subexpressões comuns, slots privados, código morto (só amd64). |
 | `alef-cc/backend/backend.h` | O que um back-end precisa implementar (`irfunc`, `irglobal`, `finish`, `print`). |
 | `target/compilation_context.h` | O `CompilationContext` passado a cada estágio (alvo, modelo de dados, opções). |
 
@@ -319,6 +321,39 @@ pequenos e medidos — sem mudar a IR nem o contrato `Backend`:
 No RISC-V, só a rematerialização reduziu o `.text` dos 143 programas de teste
 nativos de 137.283 para 105.923 bytes (−22,8%). Os comandos que produzem esses
 números fazem parte do build: `make measure-code-size` e `make measure-speed`.
+
+Depois disso o back-end amd64 ganhou mais cinco passos, nesta ordem no
+pipeline:
+
+1. ***Inlining*** (`ir_inline()`). A chamada direta de uma função `static`
+   pequena, já vista na unidade, é trocada pelo corpo dela. Funções
+   variádicas, recursão, assembly inline, `alloca`, `setjmp` e agregados
+   passados por valor continuam sendo chamadas.
+2. **Otimização da IR** (`ir_optimize()`). Constantes são dobradas; uma
+   expressão pura calculada duas vezes *no mesmo bloco* é calculada uma só;
+   um slot cujo endereço nunca escapa é trocado pelo último valor gravado
+   nele; o que ninguém lê é removido. As leituras de qualquer outra memória
+   ficam, porque a IR não diz quais são `volatile`.
+3. **Imediatos.** Uma constante que cabe num campo de 32 bits com extensão de
+   sinal é codificada na própria instrução.
+4. **Endereços indexados.** `base + índice*escala + deslocamento` vira o
+   operando de memória.
+5. ***Peephole*** (`peep.c`). Cópias, recargas de uma palavra do frame que
+   ainda está em registrador e movimentos mortos saem da cadeia de instruções.
+
+`make measure-speed` executa os programas de `tests/bench/` e confere o que
+eles imprimem. Tempo de CPU de usuário, mesma máquina:
+
+| Programa | antes destes passos | depois |
+|---|---|---|
+| `bench` | 0,313 s | 0,151 s |
+| `fib` | 0,169 s | 0,102 s |
+| `hash` | 0,119 s | 0,035 s |
+| `matmul` | 0,094 s | 0,021 s |
+| `nbody` | 0,138 s | 0,053 s |
+| `primes` | 0,079 s | 0,026 s |
+| `sort` | 0,156 s | 0,053 s |
+| `tree` | 0,135 s | 0,102 s |
 
 Duas técnicas do amd64 valem o estudo no código-fonte, porque são material de
 livro-texto implementado em poucas centenas de linhas:

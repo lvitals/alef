@@ -718,7 +718,7 @@ $(TARGETDESCOBJ): target/target.c target/target.h target/target_info.h | $(BUILD
 
 # Alef IR (alef-cc/middle/): plain C99 with no frontend or backend
 # dependency; its unit test links nothing else.
-MIDDLESRCS := alef-cc/middle/ir.c alef-cc/middle/verify.c
+MIDDLESRCS := alef-cc/middle/ir.c alef-cc/middle/inline.c alef-cc/middle/opt.c alef-cc/middle/verify.c
 
 $(BUILDDIR)/test_ir: $(UNITDIR)/test_ir.c $(MIDDLESRCS) alef-cc/middle/ir.h | $(BUILDDIR)
 	$(CC) $(CSTD) $(WARN) $(UNITDIR)/test_ir.c $(MIDDLESRCS) -o $@
@@ -740,16 +740,16 @@ $(BUILDDIR)/test_target: $(UNITDIR)/test_target.c $(TARGETDESCOBJ) $(TARGETINFOO
 # exact target match overrides the generic pattern rule for these two
 # names, same idea as test_switch_amd64 above.
 $(BUILDDIR)/test_misc: $(UNITDIR)/test_misc.c $(ALEFLIB) $(RUNTIMELIB) $(ARCHOBJS) $(TARGETOBJ) $(FMTOBJS) $(ASMLIBOBJS) | $(BUILDDIR)
-	$(CC) $(CFLAGS) $(UNITDIR)/test_misc.c $(ALEFLIB) $(ARCHOBJS) $(TARGETOBJ) $(FMTOBJS) $(ASMLIBOBJS) $(LDLIBS) -o $@
+	$(CC) $(CFLAGS) $(UNITDIR)/test_misc.c $(ARCHOBJS) $(ALEFLIB) $(TARGETOBJ) $(FMTOBJS) $(ASMLIBOBJS) $(LDLIBS) -o $@
 
 $(BUILDDIR)/test_tree: $(UNITDIR)/test_tree.c $(ALEFLIB) $(RUNTIMELIB) $(ARCHOBJS) $(TARGETOBJ) $(FMTOBJS) $(ASMLIBOBJS) | $(BUILDDIR)
-	$(CC) $(CFLAGS) $(UNITDIR)/test_tree.c $(ALEFLIB) $(ARCHOBJS) $(TARGETOBJ) $(FMTOBJS) $(ASMLIBOBJS) $(LDLIBS) -o $@
+	$(CC) $(CFLAGS) $(UNITDIR)/test_tree.c $(ARCHOBJS) $(ALEFLIB) $(TARGETOBJ) $(FMTOBJS) $(ASMLIBOBJS) $(LDLIBS) -o $@
 
 # Front-end tests (tests/unit/fe_harness.h): they run the parser, so they
 # link y.tab.o and, like test_tree, the objects codegen_c.o pulls in.
 FETESTS := lex parl decl type type2 type3 init func pack
 $(addprefix $(BUILDDIR)/test_,$(FETESTS)): $(BUILDDIR)/test_%: $(UNITDIR)/test_%.c $(UNITDIR)/fe_harness.h $(BUILDDIR)/y.tab.o $(ALEFLIB) $(RUNTIMELIB) $(ARCHOBJS) $(TARGETOBJ) $(FMTOBJS) $(ASMLIBOBJS) | $(BUILDDIR)
-	$(CC) $(CFLAGS) $(UNITDIR)/test_$*.c $(BUILDDIR)/y.tab.o $(ALEFLIB) $(ARCHOBJS) $(TARGETOBJ) $(FMTOBJS) $(ASMLIBOBJS) $(LDLIBS) -o $@
+	$(CC) $(CFLAGS) $(UNITDIR)/test_$*.c $(BUILDDIR)/y.tab.o $(ARCHOBJS) $(ALEFLIB) $(TARGETOBJ) $(FMTOBJS) $(ASMLIBOBJS) $(LDLIBS) -o $@
 
 # test_switch_amd64 is not a alef-cc/*.c test like the pattern rule above
 # assumes: it exercises libalef/rt/posix/amd64/switch_amd64.S in
@@ -792,6 +792,13 @@ $(BUILDDIR)/fmt-%.o: $(FMTDIR)/%.c | $(BUILDDIR)
 $(BUILDDIR)/test_elf64: $(UNITDIR)/test_elf64.c $(BUILDDIR)/fmt-elf64.o | $(BUILDDIR)
 	$(CC) $(CFLAGS) $(UNITDIR)/test_elf64.c $(BUILDDIR)/fmt-elf64.o -o $@
 
+# includes listing.c, for its static pinst()
+$(BUILDDIR)/test_encoders: $(UNITDIR)/test_encoders.c alef-cc/backend/amd64/listing.c alef-cc/backend/amd64/six.h $(BUILDDIR)/y.tab.o $(ALEFLIB) $(RUNTIMELIB) $(ARCHOBJS) $(TARGETOBJ) $(FMTOBJS) $(ASMLIBOBJS) | $(BUILDDIR)
+	$(CC) $(CFLAGS) $(UNITDIR)/test_encoders.c $(BUILDDIR)/y.tab.o $(ARCHOBJS) $(ALEFLIB) $(TARGETOBJ) $(FMTOBJS) $(ASMLIBOBJS) $(LDLIBS) -o $@
+
+$(BUILDDIR)/test_peep: $(UNITDIR)/test_peep.c $(BUILDDIR)/amd64-peep.o $(BUILDDIR)/amd64-asm6.o | $(BUILDDIR)
+	$(CC) $(CFLAGS) $(UNITDIR)/test_peep.c $(BUILDDIR)/amd64-peep.o $(BUILDDIR)/amd64-asm6.o -o $@
+
 $(BUILDDIR)/test_six: $(UNITDIR)/test_six.c $(BUILDDIR)/fmt-elf64.o $(BUILDDIR)/amd64-asm6.o | $(BUILDDIR)
 	$(CC) $(CFLAGS) $(UNITDIR)/test_six.c $(BUILDDIR)/fmt-elf64.o $(BUILDDIR)/amd64-asm6.o -o $@
 
@@ -817,8 +824,10 @@ $(BUILDDIR)/y.tab.o: $(BUILDDIR)/y.tab.c | $(BUILDDIR)
 # dependencies outside $(ARCHDIR) - see objfmt/'s own note above) linked
 # in even though most builds never set -6.
 
+# $(ARCHOBJS) first: the archive must still be read for what only a backend
+# calls (ir_optimize()).
 $(BOOTSTRAP_ALEFCC): $(MAINOBJ) $(BUILDDIR)/y.tab.o $(ALEFLIB) $(RUNTIMELIB) $(ARCHOBJS) $(TARGETOBJ) $(FMTOBJS) $(ASMLIBOBJS) | $(BUILDDIR)
-	$(CC) $(CFLAGS) $(MAINOBJ) $(BUILDDIR)/y.tab.o $(ALEFLIB) $(ARCHOBJS) $(TARGETOBJ) $(FMTOBJS) $(ASMLIBOBJS) $(LDLIBS) -o $@
+	$(CC) $(CFLAGS) $(MAINOBJ) $(BUILDDIR)/y.tab.o $(ARCHOBJS) $(ALEFLIB) $(TARGETOBJ) $(FMTOBJS) $(ASMLIBOBJS) $(LDLIBS) -o $@
 
 DRIVER_TARGET_SRCS := target/target.c target/target_info.c
 $(BOOTSTRAP_ALEFC): alefc/main.c $(DRIVER_TARGET_SRCS) target/target.h target/target_info.h $(BUILDDIR)/isa/cpus.h $(BOOTSTRAP_ALEFCC) $(BUILDDIR)/alef-as $(BUILDDIR)/alef-ld | $(BUILDDIR)
@@ -1012,6 +1021,17 @@ test-cpus: $(CPUTESTDEPS)
 $(addprefix test-cpu-,$(Z80FAMILY)): test-cpu-%: $(CPUTESTDEPS)
 	@$(TOOLSBUILD)/run_cpu_tests $(BUILDDIR)/alef-as $(BUILDDIR)/alef-ld $(or $(CPM),$(BUILDDIR)/cpm) $(BOOTSTRAP_ALEFC) $(TESTDIR)/cpus $(or $(N80),n80) $*
 
+# RISC-V encodings and rejects, from tests/cpus/riscv64 (no program to run:
+# that is test-riscv64-native).
+test-riscv64-encodings: $(BUILDDIR)/alef-as $(BUILDDIR)/alef-ld $(TOOLSBUILD)/run_cpu_tests
+	@$(TOOLSBUILD)/run_cpu_tests $(BUILDDIR)/alef-as $(BUILDDIR)/alef-ld - - $(TESTDIR)/cpus - riscv64
+.PHONY: test-riscv64-encodings
+
+# The same for x86-64.
+test-x86_64-encodings: $(BUILDDIR)/alef-as $(BUILDDIR)/alef-ld $(TOOLSBUILD)/run_cpu_tests
+	@$(TOOLSBUILD)/run_cpu_tests $(BUILDDIR)/alef-as $(BUILDDIR)/alef-ld - - $(TESTDIR)/cpus - x86_64
+.PHONY: test-x86_64-encodings
+
 test-bare: $(BOOTSTRAP_ALEFC) $(BUILDDIR)/cpm $(foreach c,$(Z80FAMILY_LIBCPUS),$(BUILDDIR)/rtsoft-$(c).a $(BUILDDIR)/libalef-$(c)-bare.a $(BUILDDIR)/libc-$(c)-bare.a) $(BUILDDIR)/check_layout $(TOOLSBUILD)/run_bare_tests
 	@$(TOOLSBUILD)/run_bare_tests $(BOOTSTRAP_ALEFC) $(INCDIR)/alef $(or $(CPM),$(BUILDDIR)/cpm) $(or $(QEMU_RISCV64),qemu-riscv64) $(or $(QEMU_X86_64),qemu-x86_64) $(BUILDDIR)/check_layout
 
@@ -1143,20 +1163,20 @@ compare-codegen: $(COMPARE_CODEGEN)
 # run_size_gates, run_z80_native_tests, run_alef_libc_test,
 # run_libm_test, run_libposix_test) starts with `+`: make then treats
 # it as a recursive make and shares its job slots with it.
-TEST_ALWAYS := test-architecture test-ir check-six-coverage test-target-print test-sysroot test-install-filter test-target-matrix test-size-gates test-data-model test-alef-libc test-c99 test-libm test-libc-asm test-libposix
+TEST_ALWAYS := test-architecture test-ir check-six-coverage test-target-print test-sysroot test-install-filter test-target-matrix test-size-gates test-data-model test-alef-libc test-c99 test-libm test-libc-asm test-libposix test-tab2c
 
 test-architecture: $(CHECK_COMPILER_ARCHITECTURE)
 	@$(CHECK_COMPILER_ARCHITECTURE) $(abspath .)
 TEST_SELECTED :=
 ifneq ($(filter amd64,$(ALEF_RESOLVED_ARCHES)),)
-TEST_SELECTED += test-elf-input test-driver test-samples test-syntax test-stress test-units test-fuzz test-native-samples test-stdlib test-libc-c test-pipeline-parity test-native test-switch-lowering test-native-diag test-object test-link
+TEST_SELECTED += test-x86_64-encodings test-elf-input test-driver test-samples test-syntax test-stress test-units test-fuzz test-native-samples test-stdlib test-libc-c test-pipeline-parity test-native test-switch-lowering test-native-diag test-object test-link
 endif
 ifneq ($(filter z80,$(ALEF_RESOLVED_ARCHES)),)
 TEST_SELECTED += test-bare test-z80-native test-cpus
 endif
 # skipped (not failed) where qemu-riscv64 is missing
 ifneq ($(filter riscv64,$(ALEF_RESOLVED_ARCHES)),)
-TEST_SELECTED += test-riscv64-native
+TEST_SELECTED += test-riscv64-native test-riscv64-encodings
 endif
 
 test: $(TESTBINS) $(TEST_ALWAYS) $(TEST_SELECTED)
@@ -1458,15 +1478,20 @@ measure-code-size: $(ALEFC) $(BOOTSTRAP_ALEFC) $(HOSTEDRT)
 		t=$$((t + $$(size $$b | awk 'NR==2{print $$1}'))); n=$$((n + 1)); \
 	done; printf 'tests/native (%d programs) .text: %d\n' $$n $$t
 
-# tests/bench/bench.c compiled by the bootstrap toolchain: the least user
-# CPU time of five runs (wall time is too noisy on a shared machine), and
-# its checksum.
+# Each tests/bench/*.c compiled by the bootstrap toolchain: the least user
+# CPU time of five runs (wall time is too noisy on a shared machine).  A
+# program that does not print tests/bench/expected/<name>.out fails.
 measure-speed: $(BOOTSTRAP_ALEFC) $(HOSTEDRT)
 	@mkdir -p $(MEASUREDIR)
-	@ALEFINC=$(INCDIR)/alef $(BOOTSTRAP_ALEFC) -o $(MEASUREDIR)/bench $(TESTDIR)/bench/bench.c
-	@bash -c 'TIMEFORMAT=%U; for k in 1 2 3 4 5; do { time $(MEASUREDIR)/bench >$(MEASUREDIR)/bench.out; } 2>&1; done' | \
-		sort -n | head -1 | xargs printf 'tests/bench/bench.c: %s s user'
-	@printf ' (checksum %s)\n' "$$(cat $(MEASUREDIR)/bench.out)"
+	@st=0; for f in $(TESTDIR)/bench/*.c; do \
+		n=$$(basename $$f .c); b=$(MEASUREDIR)/$$n; \
+		ALEFINC=$(INCDIR)/alef $(BOOTSTRAP_ALEFC) -o $$b $$f || { st=1; continue; }; \
+		t=$$(B=$$b bash -c 'TIMEFORMAT=%U; for k in 1 2 3 4 5; do { time $$B >$$B.out; } 2>&1; done' | \
+			sort -n | head -1); \
+		if cmp -s $$b.out $(TESTDIR)/bench/expected/$$n.out; then \
+			printf '%-8s %s s user\n' $$n "$$t"; \
+		else echo "measure-speed: $$n: wrong result" >&2; st=1; fi; \
+	done; exit $$st
 
 coverage: test
 	gcov -b -o $(BUILDDIR) $(SRCS)
@@ -1647,11 +1672,12 @@ ALEFASOBJS   += $(ALEFASOBJDIR)/obj6.o
 ALEFASOBJS   += $(ALEFASOBJDIR)/roles.o
 ALEFASCFLAGS := -std=c99 -pedantic -Wall -Wextra -I$(ISABUILDDIR) -Iisa -MMD -MP
 
-.PHONY: isa-tables alef-as clean-alef-as test-asm
+.PHONY: isa-tables alef-as clean-alef-as test-asm test-tab2c
 
-$(TAB2C): tools/tab2c/tab2c.c
+# isa/roles.c: tab2c checks the operands of each record as alef-as reads them
+$(TAB2C): tools/tab2c/tab2c.c isa/roles.c isa/roles.h isa/tab_runtime.h
 	@mkdir -p $(dir $@)
-	$(CC) -std=c99 -pedantic -Wall -Wextra -O2 -o $@ tools/tab2c/tab2c.c
+	$(CC) -std=c99 -pedantic -Wall -Wextra -O2 -Iisa -o $@ tools/tab2c/tab2c.c isa/roles.c
 
 $(ISABUILDDIR)/%.tab.h: $(ISATABDIR)/%.tab $(TAB2C) isa/tab_runtime.h $(ISAINCTABS)
 	@mkdir -p $(ISABUILDDIR)
@@ -1702,6 +1728,15 @@ $(BUILDDIR)/alef-as: $(ALEFASOBJS)
 
 clean-alef-as:
 	rm -rf $(TAB2C) $(ISABUILDDIR) $(ALEFASOBJDIR) $(BUILDDIR)/alef-as
+
+# The bits of the RISC-V immediates, in the table and in the linker's
+# riscv_reloc.h (run by `test`, with the other unit tests).
+$(BUILDDIR)/test_isa_fields: $(UNITDIR)/test_isa_fields.c isa/roles.c isa/roles.h isa/tab_runtime.h objfmt/riscv_reloc.h $(ISABUILDDIR)/riscv64.tab.h | $(BUILDDIR)
+	$(CC) $(CSTD) $(WARN) -Wno-unused-const-variable -Iisa -I$(ISABUILDDIR) $(UNITDIR)/test_isa_fields.c isa/roles.c -o $@
+
+# Tables tab2c must refuse (tests/tab2c/bad) and accept (tests/tab2c/good).
+test-tab2c: $(TAB2C) $(TOOLSBUILD)/run_tab2c_tests
+	@$(TOOLSBUILD)/run_tab2c_tests $(TAB2C) $(TESTDIR)/tab2c
 
 # Exercises real .s programs
 # through alef-as (not alefc -6's own six_encode() path) + alef-ld,

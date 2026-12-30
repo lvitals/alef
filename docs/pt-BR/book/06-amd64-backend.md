@@ -4,14 +4,14 @@
 > responsabilidade: `select.c` (seleção de instruções a partir da IR),
 > `emit.c` (fluxo de instruções, layout de dados, o descritor `Backend`),
 > `listing.c` (texto assembly para o `alef-as`), `object.c` (objeto Obj6 e ELF
-> autônomo), `asm6.c` (o codificador) e `six.h`/`amd64.h` (declarações
+> autônomo), `peep.c` (o passo de *peephole*), `asm6.c` (o codificador) e `six.h`/`amd64.h` (declarações
 > compartilhadas).
 
 O back-end amd64 (`alef-cc/backend/amd64/`) é o mais antigo e mais exaustivamente validado dos back-ends e a referência dos demais. Seleciona instruções a partir da IR (Capítulo 4A), as codifica (prefixos REX, bytes ModRM/SIB) com um pequeno codificador escrito à mão e produz um executável ELF autônomo ou um objeto `Obj6` para o linker. Implementa a ABI System V AMD64. Este capítulo descreve seu projeto, decisão por decisão.
 
 ## 6.1 Visão geral e vocabulário
 
-A seleção de instruções (`select.c`) produz uma cadeia de registros `Inst` (`six.h`): um opcode (`AMOV`, `AADD`, `AJLO`, …), um `Adres` destino e um origem (uma forma de endereçamento: registrador `Dreg`, memória `Dmem` com registrador-base arbitrário e deslocamento, absoluto `Dabs`, constante `Dconst` e uma referência a símbolo para relocações). O codificador (`asm6.c`, `six_encode()`) transforma a cadeia em bytes em duas passadas. O banco de registradores são os dezesseis gerais `Rax…R15` (numerados como no hardware, de modo que "número do registrador" e "codificação" coincidem) mais `Xmm0…Xmm7` para SSE. Dois bancos nunca compartilham um slot de operando: o *opcode* sempre diz que banco um operando usa.
+A seleção de instruções (`select.c`) produz uma cadeia de registros `Inst` (`six.h`): um opcode (`AMOV`, `AADD`, `AJLO`, …), um `Adres` destino e um origem (uma forma de endereçamento: registrador `Dreg`, memória `Dmem` com registrador-base arbitrário, registrador-índice escalado opcional e deslocamento, absoluto `Dabs`, constante `Dconst` e uma referência a símbolo para relocações). O codificador (`asm6.c`, `six_encode()`) transforma a cadeia em bytes em duas passadas. O banco de registradores são os dezesseis gerais `Rax…R15` (numerados como no hardware, de modo que "número do registrador" e "codificação" coincidem) mais `Xmm0…Xmm7` para SSE. Dois bancos nunca compartilham um slot de operando: o *opcode* sempre diz que banco um operando usa.
 
 ## 6.2 Layout de frame e o modelo de registradores
 

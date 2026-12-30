@@ -1,0 +1,4 @@
+; expect: 4: error: 'n.x': the size must be b, w, d or q
+.ARCH t
+.INCLUDE ../base.tab
+.INSTR add n:imm8 = C6 n.x

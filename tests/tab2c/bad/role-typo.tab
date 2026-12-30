@@ -1,0 +1,4 @@
+; expect: 4: error: instruction 'add reg46': 'reg46' is no operand role
+.ARCH t
+.INCLUDE ../base.tab
+.INSTR add r:reg46 = 10000rrr

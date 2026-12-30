@@ -1,0 +1,20 @@
+; expect: 19: error: instruction 'mv rd': a 1-bit field cannot hold 'rd' (x2 is 2)
+.ARCH f
+.ENDIAN     little
+.WORDSIZE   8
+.INSNALIGN  4
+.STACKALIGN 16
+.REDZONE    0
+.ELFMACHINE 0
+.ENCSTYLE   fields
+.REG x0 G 0 8
+.REG x1 G 1 8
+.ROLE rd    reg
+.ROLE rs1   reg
+.ROLE imm12 imm bits=12 label
+.ROLE imm10 imm bits=10
+.ROLE rel13 rel bits=13
+.RELOC R_LO12 size=4 pcrel=0
+.FORMAT N bits=32 layout=opcode:31 rd:1
+.INSTR mv rd = N opcode=0x0
+.REG x2 G 2 8

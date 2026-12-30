@@ -1,0 +1,5 @@
+; expect: 4: error: role 'nz' is a keyword
+.ARCH t
+.INCLUDE ../base.tab
+.ROLE nz reg
+.INSTR nop = 00

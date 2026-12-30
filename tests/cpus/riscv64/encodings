@@ -1,0 +1,16 @@
+# RV64IM. instruction | - | bytes (`x` is the address after it)
+addi a0,zero,5     | - | 13055000
+addi a0,a1,2047    | - | 1385f57f
+addi a0,a1,-2048   | - | 13850580
+add a0,a0,a0       | - | 3305a500
+slli a0,a1,63      | - | 1395f503
+srli a0,a1,3       | - | 13d53500
+srai a0,a1,3       | - | 13d53540
+srai a0,a1,63      | - | 13d5f543
+sd a0,a1,-2048     | - | 2330b580
+lui a0,0xfffff     | - | 37f5ffff
+lui a0,0           | - | 37050000
+beq a0,a1,x        | - | 6302b500
+bgeu a0,a1,x       | - | 6372b500
+jal ra,x           | - | ef004000
+beq a0,a1,x+4      | - | 6304b500

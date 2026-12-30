@@ -139,5 +139,4 @@ Planejados, não iniciados. Cada um vira um documento de design em
   passasse pelo `gcc`);
 - AddressSanitizer, ThreadSanitizer, MemorySanitizer para programas do
   *usuário* (outros runtimes, com memória-sombra; recusados com mensagem
-  clara);
-- CI hospedada: a validação é local (`make test`), por decisão.
+  clara).

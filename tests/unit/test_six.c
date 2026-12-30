@@ -1471,9 +1471,76 @@ test_liveness_call_classes(void)
 		"stack and frame pointers are reserved");
 }
 
+/* Indexed memory and immediate operands: the bytes alef-as gives the same
+ * text (tests/cpus/x86_64/encodings). */
+static void
+test_index_and_immediate(void)
+{
+	static struct { const char *text, *bytes; Inst in; } t[] = {
+		{ "mov rax,[rbx+rcx*4+8]", "488b848b08000000",
+		  { .op = AMOV, .width = 8, .dst = { .type = Dreg, .reg = Rax },
+		    .src = { .type = Dmem, .reg = Rbx, .index = Rcx, .scale = 4, .ival = 8 } } },
+		{ "mov eax,[r12+r13*8-16]", "438b84ecf0ffffff",
+		  { .op = AMOV, .width = 4, .dst = { .type = Dreg, .reg = Rax },
+		    .src = { .type = Dmem, .reg = R12, .index = R13, .scale = 8, .ival = -16 } } },
+		{ "mov [rbp+r9*1+0],r10b", "4688940d00000000",
+		  { .op = AMOV, .width = 1, .dst = { .type = Dmem, .reg = Rbp, .index = R9, .scale = 1, .ival = 0 },
+		    .src = { .type = Dreg, .reg = R10 } } },
+		{ "mov rax,[r12+4]", "498b842404000000",
+		  { .op = AMOV, .width = 8, .dst = { .type = Dreg, .reg = Rax },
+		    .src = { .type = Dmem, .reg = R12, .index = 0, .scale = 0, .ival = 4 } } },
+		{ "movsd xmm1,[rdx+r8*8+0]", "f2420f108cc200000000",
+		  { .op = AMOVSD, .width = 8, .dst = { .type = Dreg, .reg = Xmm1 },
+		    .src = { .type = Dmem, .reg = Rdx, .index = R8, .scale = 8, .ival = 0 } } },
+		{ "lea rdi,[rax+rax*2+0]", "488dbc4000000000",
+		  { .op = ALEA, .width = 8, .dst = { .type = Dreg, .reg = Rdi },
+		    .src = { .type = Dmem, .reg = Rax, .index = Rax, .scale = 2, .ival = 0 } } },
+		{ "add rax,5", "4881c005000000",
+		  { .op = AADD, .width = 8, .dst = { .type = Dreg, .reg = Rax },
+		    .src = { .type = Dconst, .ival = 5 } } },
+		{ "cmp r9d,-7", "4181f9f9ffffff",
+		  { .op = ACMP, .width = 4, .dst = { .type = Dreg, .reg = R9 },
+		    .src = { .type = Dconst, .ival = -7 } } },
+		{ "imul r10,1000", "4d69d2e8030000",
+		  { .op = AIMUL, .width = 8, .dst = { .type = Dreg, .reg = R10 },
+		    .src = { .type = Dconst, .ival = 1000 } } },
+		{ "imul eax,3", "69c003000000",
+		  { .op = AIMUL, .width = 4, .dst = { .type = Dreg, .reg = Rax },
+		    .src = { .type = Dconst, .ival = 3 } } },
+		{ "shl r11,3", "49c1e303",
+		  { .op = ASHL, .width = 8, .dst = { .type = Dreg, .reg = R11 },
+		    .src = { .type = Dconst, .ival = 3 } } },
+		{ "sar eax,31", "c1f81f",
+		  { .op = ASAR, .width = 4, .dst = { .type = Dreg, .reg = Rax },
+		    .src = { .type = Dconst, .ival = 31 } } },
+		{ "sar r9,63", "49c1f93f",
+		  { .op = ASAR, .width = 8, .dst = { .type = Dreg, .reg = R9 },
+		    .src = { .type = Dconst, .ival = 63 } } },
+	};
+	unsigned char got[32];
+	char hex[65];
+	unsigned long long use, def;
+	long n;
+	size_t k;
+	int j;
+
+	for(k = 0; k < sizeof t / sizeof t[0]; k++){
+		n = six_encode(&t[k].in, got, sizeof got, -1, 0, 0, 0, 0, 0, 0, 0, 0);
+		hex[0] = 0;
+		for(j = 0; j < n; j++)
+			sprintf(hex + 2*j, "%02x", got[j]);
+		expect(strcmp(hex, t[k].bytes) == 0, t[k].text);
+	}
+	six_usedef(&t[0].in, &use, &def);
+	expect(use == (SIX_GPR(Rbx)|SIX_GPR(Rcx)) && def == SIX_GPR(Rax), "an index is read");
+	six_usedef(&t[10].in, &use, &def);
+	expect(use == SIX_GPR(R11) && def == SIX_GPR(R11), "a constant shift leaves rcx alone");
+}
+
 int
 main(void)
 {
+	test_index_and_immediate();
 	test_matches_handwritten();
 	test_asubi_rex();
 	test_byte_rex();

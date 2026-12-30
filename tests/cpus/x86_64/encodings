@@ -1,0 +1,52 @@
+# x86-64, Intel syntax. instruction | - | bytes, those of GNU as but where noted
+mov rax,rbx              | - | 4889d8
+mov r9,rax               | - | 4989c1
+mov r10d,r11d            | - | 4589da
+mov sil,dil              | - | 4088fe
+mov al,255               | - | b0ff
+mov al,-1                | - | b0ff
+# GNU as takes the shorter B8+r
+mov ax,65535             | - | 66b8ffff
+mov rax,0x123456789abcdef0 | - | 48b8f0debc9a78563412
+add rcx,r12              | - | 4c01e1
+cmp r8,1000              | - | 4981f8e8030000
+imul rax,rcx             | - | 480fafc1
+push r12                 | - | 4154
+pop rbx                  | - | 5b
+# x87: the destination st(i) is in the opcode
+fld st3                  | - | d9c3
+fxch st2                 | - | d9ca
+fadd st0,st2             | - | d8c2
+fmul st1,st0             | - | dcc9
+fmul st2,st0             | - | dcca
+fsub st1,st0             | - | dce9
+fsubr st3,st0            | - | dce3
+fsubp st4,st0            | - | deec
+fdiv st2,st0             | - | dcfa
+fdivrp st2,st0           | - | def2
+fucomip st0,st1          | - | dfe9
+# an index register, and constants as immediates (asm6.c emits the same)
+mov rax,[rbx+rcx*4+8]    | - | 488b848b08000000
+mov eax,[r12+r13*8-16]   | - | 438b84ecf0ffffff
+mov [rbp+r9*1+0],r10b    | - | 4688940d00000000
+mov rax,[r12+4]          | - | 498b842404000000
+movsd xmm1,[rdx+r8*8+0]  | - | f2420f108cc200000000
+lea rdi,[rax+rax*2+0]    | - | 488dbc4000000000
+add rax,5                | - | 4881c005000000
+cmp r9d,-7               | - | 4181f9f9ffffff
+imul r10,1000            | - | 4d69d2e8030000
+imul eax,3               | - | 69c003000000
+shl r11,3                | - | 49c1e303
+sar eax,31               | - | c1f81f
+sar r9,63                | - | 49c1f93f
+# a sign-extended field takes no number from 2^(bits-1) up
+mov rax,2147483648     | - | 48b80000008000000000
+mov rax,4294967295     | - | 48b8ffffffff00000000
+mov rax,-1             | - | 48c7c0ffffffff
+mov eax,4294967295     | - | b8ffffffff
+mov r9w,1              | - | 6641b90100
+lea eax,[rcx+rdx*4+8]  | - | 8d849108000000
+jmp r11                | - | 41ffe3
+fldt [r12+16]          | - | 41dbac2410000000
+fistpll [r9]           | - | 41dfb900000000
+stmxcsr [r13+8]        | - | 410fae9d08000000

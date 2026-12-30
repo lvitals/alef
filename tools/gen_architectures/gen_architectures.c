@@ -93,9 +93,10 @@ main(int argc, char **argv)
 		printf("\t{ \"%s\", &%s_archinfo, %s_regs, %s_NREGS, %s_formats, "
 			"%s_NFORMATS, %s_abilists, %s_NABI, %s_instrs, %s_NINSTR, "
 			"%s_instr_order, %s_classes, %s_NCLASSES, %s_cpus, %s_NCPUS, "
-			"%s_relax, %s_NRELAX },\n",
+			"%s_relax, %s_NRELAX, %s_relocs, %s_NRELOCS, "
+			"%s_roles, %s_NROLES, %s_far, %s_NFAR },\n",
 			stem, id, id, up, id, up, id, up, id, up, id,
-			id, up, id, up, id, up);
+			id, up, id, up, id, up, id, up, id, up, id, up);
 	}
 	printf("};\n");
 	printf("enum { TAB_NARCHITECTURES = %d };\n\n", n);

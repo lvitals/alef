@@ -2216,215 +2216,504 @@ declname(int t, YYSTYPE *v)
 	return t;
 }
 
-static int
-yylex_(void)
+/* A token read ahead. */
+typedef struct Token Token;
+struct Token {
+	int t;
+	YYSTYPE v;
+};
+
+static void
+readtoken(Token *k)
 {
-	int t, t2, t3, t4, i;
-	YYSTYPE v, v2, v3, v4;
+	k->t = nextraw(&k->v);
+}
 
-	if(npush > 0) {
-		yylval = pushval[0];
-		t = pushtok[0];
-		npush--;
-		for(i = 0; i < npush; i++) {
-			pushtok[i] = pushtok[i + 1];
-			pushval[i] = pushval[i + 1];
-		}
-		return declname(t, &yylval);
-	}
+/* The n tokens at k are the next ones yylex_() answers. */
+static void
+pushback(const Token *k, int n)
+{
+	int i;
 
-	t = nextraw(&v);
-	if(tagarmed) {
-		tagarmed = 0;
-		if((t == Tid && v.sym == tagsym) ||
-		   (t == Ttypename && v.ltype.s == tagsym)) {
-			/*
-			 * Alef's cosmetic `struct Foo {...} Foo;` repeats the
-			 * tag after `}` - skip it. Real C's
-			 * `struct Foo {...} Foo[1];` / `Foo = ...;` / `*Foo;`
-			 * (musl's `builtin_tls[1]`) uses the SAME spelling as
-			 * a declarator: peek one token; a declarator-start
-			 * keeps this name as Tid instead of discarding it.
-			 * Bare `;` stays Alef's no-op skip (cmode still gets
-			 * `struct Foo {...} Foo;` as a variable via the peek
-			 * of `;` being treated as C when cmode is set).
-			 */
-			t2 = nextraw(&v2);
-			if(t2 == '[' || t2 == '=' || t2 == '*' || t2 == ',' ||
-			   t2 == '(' || (cmode && t2 == ';')) {
-				if(t == Ttypename) {
-					t = Tid;
-					v.sym = tagsym;
-				}
-				pushtok[0] = t2;
-				pushval[0] = v2;
-				npush = 1;
-			} else
-				t = t2, v = v2;
-		}
+	for(i = 0; i < n; i++) {
+		pushtok[i] = k[i].t;
+		pushval[i] = k[i].v;
 	}
+	npush = n;
+}
+
+static int
+answer(const Token *k)
+{
+	yylval = k->v;
+	return k->t;
+}
+
+/* A Ttypename read as the ordinary name it is spelled as; its Sym stays a
+ * type's for the next time. */
+static void
+asname(Token *k)
+{
+	k->v.sym = k->v.ltype.s;
+	k->t = Tid;
+}
+
+/* The oldest token pushed back. */
+static int
+poptoken(void)
+{
+	int t, i;
+
+	yylval = pushval[0];
+	t = pushtok[0];
+	npush--;
+	for(i = 0; i < npush; i++) {
+		pushtok[i] = pushtok[i + 1];
+		pushval[i] = pushval[i + 1];
+	}
+	return declname(t, &yylval);
+}
+
+/* k, right after a struct's `}`: the tag again? */
+static void
+repeatedtag(Token *k)
+{
+	if(!(k->t == Tid && k->v.sym == tagsym) &&
+	   !(k->t == Ttypename && k->v.ltype.s == tagsym))
+		return;
 	/*
-	 * `char *byte`/`uint8_t *byte` - vix/'s own real trigger (a
-	 * large, unmodified real C editor): `byte` is BOTH Alef's own
-	 * synonym for `char` (lex.c's own keyword table: `{"byte",
-	 * Tchar}`, same token as real `char` itself - see cshim/stdint.h's
-	 * own `typedef byte uint8_t;`) AND, throughout vix/'s own real C
-	 * source, an utterly ordinary out-parameter name for "the one
-	 * byte this function reads/writes" (`text_byte_get(..., char
-	 * *byte)` and friends). The `Typename check`/`Typename Typename`
-	 * fix just below this function (peeking FORWARD for a declarator
-	 * name immediately after a base type) can't catch this specific
-	 * shape: a `*` sits between the base type and `byte` here, so the
-	 * token immediately following the base type is `'*'`, not `byte`
-	 * itself - `byte` only ever becomes the CURRENT token on a LATER,
-	 * separate call to this function, with no memory a `*` came right
-	 * before it unless something outside pushtok[]/pushval[] (which
-	 * only ever looks forward) remembers that. `lasttok` (just above)
-	 * is that memory. A base type can never be followed directly by
-	 * `*` and then ANOTHER base type in real, legal C (`char *char`
-	 * is not a thing) - so seeing `Tchar` spelled "byte" right after
-	 * `*` is unambiguous, the same reasoning as the sticky, permanent
-	 * `v.sym->lexval = Tid` rewrite the `check` fix below already
-	 * uses (every LATER plain reference to the same spelling, e.g.
-	 * `byte == '\n'`, is an ordinary symbol-table lookup after that -
-	 * this only ever needs to fire once per spelling).
+	 * Alef's cosmetic `struct Foo {...} Foo;` repeats the
+	 * tag after `}` - skip it. Real C's
+	 * `struct Foo {...} Foo[1];` / `Foo = ...;` / `*Foo;`
+	 * (musl's `builtin_tls[1]`) uses the SAME spelling as
+	 * a declarator: peek one token; a declarator-start
+	 * keeps this name as Tid instead of discarding it.
+	 * Bare `;` stays Alef's no-op skip (cmode still gets
+	 * `struct Foo {...} Foo;` as a variable via the peek
+	 * of `;` being treated as C when cmode is set).
 	 */
-	if(t == Tchar && v.sym != nil && lasttok == '*' &&
-	   strcmp(v.sym->name, "byte") == 0) {
-		t = Tid;
-		v.sym->lexval = Tid;
-	}
-	t = declname(t, &v);
-	/*
-	 * C: `goto Name` — Name may spell a typedef; labels are their own
-	 * namespace, so the token after Tgoto is always an ordinary Tid.
-	 */
-	if(cmode && lasttok == Tgoto && t == Ttypename && v.ltype.s != nil) {
-		yylval.sym = v.ltype.s;
-		return Tid;
-	}
-	if(t == Tstring) {
-		/*
-		 * Real C's adjacent-string-literal concatenation
-		 * (translation phase 6 - `"" "not enough memory"`,
-		 * lstring.c's own MEMERRMSG, most often seen exactly
-		 * like this: an empty literal a macro prepends
-		 * unconditionally, concatenated onto the real text next
-		 * to it) - Alef's own grammar has no rule at all for two
-		 * Tstring tokens in a row, a real syntax error otherwise.
-		 * Merged right here, in the *lexer*, into one Tstring
-		 * carrying the combined text - the parser never needs to
-		 * know this happened, same as C's own translation-phase
-		 * split (concatenation happens before parsing proper,
-		 * not as a grammar rule). mergestrings() (below) is shared
-		 * with the '?' disambiguation's own one-token lookahead,
-		 * just below - see its own note on why it needs this too.
-		 */
-		t2 = mergestrings(&v, &v2);
-		pushtok[0] = t2;
-		pushval[0] = v2;
-		npush = 1;
-	}
-	if(t == '?') {
-		/*
-		 * Real C's ternary (`cond ? a : b` - expr's own port note
-		 * in parl.y) and Alef's own postfix `?` (`term '?'` -
-		 * OCSND, a channel send-ready query - samples/09_alt.l,
-		 * 13_buffered_chan.l) both shift on the exact same bare '?'
-		 * token right after a term/expr, and no amount of bison
-		 * precedence fixes that: the ambiguity is which RULE to
-		 * reduce through once something else follows, not which of
-		 * two tokens this is - LALR(1) can't tell "shift toward
-		 * continuing a ternary" from "shift `?` onto term, about to
-		 * reduce OCSND" with only the `?` itself to go on
-		 * (confirmed: the grammar's default, shift, silently always
-		 * picked OCSND's own path, breaking every real ternary -
-		 * `1 ? 2 : 3` failed with "syntax error near symbol '2'").
-		 * Resolved the same way as every other genuinely
-		 * LALR(1)-unresolvable case in this file: the *lexer*
-		 * decides, using a lookahead this parser doesn't get - a
-		 * real ternary's `?` is always immediately followed by the
-		 * START of its middle expr, while OCSND's own `?` never is
-		 * (`c?` stands alone as a complete expression - a case
-		 * guard's own `:`, `13_buffered_chan.l`'s own `c?)` as a
-		 * plain function argument, ...; first tried keying only on
-		 * an immediately-following `:`, which missed that second,
-		 * equally real shape). Peeking past '?' and returning the
-		 * distinct Tcsnd token whenever what follows CAN'T start an
-		 * expression (startsexpr(), below - term's own grammar now
-		 * shifts on Tcsnd, not '?', for OCSND) leaves plain '?'
-		 * exclusively to the ternary - and to OCRCV's own prefix
-		 * `'?' castexpr`, always followed by the same set.
-		 */
-		/*
-		 * `n ? "0x%" FRMLEN "x" : ...` (lstrlib.c's own real
-		 * trigger, unmodified Lua 5.4) - this peek can itself land on
-		 * a Tstring that has more adjacent literals following it;
-		 * mergestrings() (below) needs to run on THIS Tstring too,
-		 * same as the ordinary top-level case just above, or the
-		 * un-merged pieces reach the parser as two bare Tstring
-		 * tokens in a row with no grammar rule for that shape ("syntax
-		 * error, near symbol 'n'" - a real bug found compiling real
-		 * lstrlib.c). Two slots pushed back here instead of one
-		 * (pushtok[]/pushval[] are sized for exactly this): the fully-
-		 * merged string itself (returned next) AND whatever token
-		 * ends its own concatenation run (returned after that) -
-		 * `mergestrings()` only merges the STRING value in place,
-		 * leaving this call site in charge of its own pushback
-		 * bookkeeping, since a plain top-level Tstring (just above)
-		 * only ever needs ONE slot for that same terminator.
-		 */
-		t2 = nextraw(&v2);
-		/*
-		 * `union arg arg; ... arg.p ? arg.p : "(null)"` (musl
-		 * vfprintf): the tag and the variable share a Sym. rawlex
-		 * yields Ttypename for that name; without an instance→Tid
-		 * rewrite here, startsexpr() rejects it and this `?` is
-		 * misclassified as Tcsnd (Alef channel probe), breaking
-		 * the ternary. Prefer the in-scope variable, same as the
-		 * Ttypename+'.' / '[' paths below.
-		 */
-		if(t2 == Ttypename && v2.ltype.s != nil &&
-		   v2.ltype.s->instance != nil) {
-			v2.sym = v2.ltype.s;
-			t2 = Tid;
+	readtoken(k + 1);
+	if(k[1].t == '[' || k[1].t == '=' || k[1].t == '*' || k[1].t == ',' ||
+	   k[1].t == '(' || (cmode && k[1].t == ';')) {
+		if(k->t == Ttypename) {
+			k->t = Tid;
+			k->v.sym = tagsym;
 		}
-		if(t2 == Tstring) {
-			t3 = mergestrings(&v2, &v3);
-			pushtok[0] = t2;
-			pushval[0] = v2;
-			pushtok[1] = t3;
-			pushval[1] = v3;
-			npush = 2;
-		} else {
-			pushtok[0] = t2;
-			pushval[0] = v2;
-			npush = 1;
-		}
-		yylval = v;
-		return startsexpr(t2) ? t : Tcsnd;
-	}
+		pushback(k + 1, 1);
+	} else
+		*k = k[1];
+}
+
+/*
+ * Real C's ternary (`cond ? a : b` - expr's own port note
+ * in parl.y) and Alef's own postfix `?` (`term '?'` -
+ * OCSND, a channel send-ready query - samples/09_alt.l,
+ * 13_buffered_chan.l) both shift on the exact same bare '?'
+ * token right after a term/expr, and no amount of bison
+ * precedence fixes that: the ambiguity is which RULE to
+ * reduce through once something else follows, not which of
+ * two tokens this is - LALR(1) can't tell "shift toward
+ * continuing a ternary" from "shift `?` onto term, about to
+ * reduce OCSND" with only the `?` itself to go on
+ * (confirmed: the grammar's default, shift, silently always
+ * picked OCSND's own path, breaking every real ternary -
+ * `1 ? 2 : 3` failed with "syntax error near symbol '2'").
+ * Resolved the same way as every other genuinely
+ * LALR(1)-unresolvable case in this file: the *lexer*
+ * decides, using a lookahead this parser doesn't get - a
+ * real ternary's `?` is always immediately followed by the
+ * START of its middle expr, while OCSND's own `?` never is
+ * (`c?` stands alone as a complete expression - a case
+ * guard's own `:`, `13_buffered_chan.l`'s own `c?)` as a
+ * plain function argument, ...; first tried keying only on
+ * an immediately-following `:`, which missed that second,
+ * equally real shape). Peeking past '?' and returning the
+ * distinct Tcsnd token whenever what follows CAN'T start an
+ * expression (startsexpr(), below - term's own grammar now
+ * shifts on Tcsnd, not '?', for OCSND) leaves plain '?'
+ * exclusively to the ternary - and to OCRCV's own prefix
+ * `'?' castexpr`, always followed by the same set.
+ */
+static int
+question(Token *k)
+{
 	/*
-	 * Tset (real C's `enum` - lex.c's own keyword table maps it
-	 * straight onto Alef's native `set`) joins Taggregate/Tunion here
-	 * too: `enum Tag` needs the exact same "bare reference to an
-	 * already-declared tag" collapse (real C's `cast(enum OpMode,
-	 * ...)`, lopcodes.h, reached again long after `enum OpMode
-	 * {...};` first declared it - lopcodes.c) and the exact same
-	 * "fresh tag, body follows" replay (real C's `typedef enum Tag
-	 * {...} Tag;`, lcode.h's `BinOpr`/`UnOpr`, lstrlib.c's
-	 * `KOption`), for the same underlying reason: unlike
-	 * struct/union, a C enum can never be forward-declared without a
-	 * body (no such thing as an incomplete enum), so every occurrence
-	 * of `enum Tag` this port has actually hit is one of these two
-	 * shapes, never the opaque-pointer-to-incomplete-type shape
-	 * struct/union also handle above (harmless if it ever were: the
-	 * `Tid`/`*`-after-fresh-tag branch below is generic, not
-	 * struct/union-specific, and Alef's own native `set` has no
-	 * samples/tests exercising a bare `set Tag;` reference today to
-	 * regress).
+	 * `n ? "0x%" FRMLEN "x" : ...` (lstrlib.c's own real
+	 * trigger, unmodified Lua 5.4) - this peek can itself land on
+	 * a Tstring that has more adjacent literals following it;
+	 * mergestrings() (below) needs to run on THIS Tstring too,
+	 * same as the ordinary top-level case just above, or the
+	 * un-merged pieces reach the parser as two bare Tstring
+	 * tokens in a row with no grammar rule for that shape ("syntax
+	 * error, near symbol 'n'" - a real bug found compiling real
+	 * lstrlib.c). Two slots pushed back here instead of one
+	 * (pushtok[]/pushval[] are sized for exactly this): the fully-
+	 * merged string itself (returned next) AND whatever token
+	 * ends its own concatenation run (returned after that) -
+	 * `mergestrings()` only merges the STRING value in place,
+	 * leaving this call site in charge of its own pushback
+	 * bookkeeping, since a plain top-level Tstring (just above)
+	 * only ever needs ONE slot for that same terminator.
 	 */
-	if(t != Taggregate && t != Tunion && t != Tset) {
+	readtoken(k + 1);
+	/*
+	 * `union arg arg; ... arg.p ? arg.p : "(null)"` (musl
+	 * vfprintf): the tag and the variable share a Sym. rawlex
+	 * yields Ttypename for that name; without an instance→Tid
+	 * rewrite here, startsexpr() rejects it and this `?` is
+	 * misclassified as Tcsnd (Alef channel probe), breaking
+	 * the ternary. Prefer the in-scope variable, same as the
+	 * Ttypename+'.' / '[' paths below.
+	 */
+	if(k[1].t == Ttypename && k[1].v.ltype.s != nil &&
+	   k[1].v.ltype.s->instance != nil)
+		asname(k + 1);
+	if(k[1].t == Tstring) {
+		k[2].t = mergestrings(&k[1].v, &k[2].v);
+		pushback(k + 1, 2);
+	} else
+		pushback(k + 1, 1);
+	if(!startsexpr(k[1].t))
+		k->t = Tcsnd;
+	return answer(k);
+}
+
+/*
+ * `unsigned short [3]` - musl's own real <stdlib.h>
+ * (`erand48`/`nrand48`/`jrand48`/`seed48`), an
+ * UNNAMED array function parameter with no `*` at
+ * all: `parl.y`'s own `xtname` has a pre-existing
+ * alternative, `Ttypename '[' variant ']'` (Alef's
+ * native polymorphic ADT variant-instantiation
+ * syntax, `variant`'s own rule) - a real, genuine
+ * LALR(1) ambiguity right here (confirmed with
+ * `bison -Wcounterexamples`, not by inspection: 4
+ * shift/reduce conflicts found against the 2
+ * expected, both new ones on token `[`), since after
+ * any of this block's own trigger tokens reduces to
+ * `xtname`, seeing `[` next could mean EITHER "start
+ * a real array-size parameter declarator" or
+ * "continue `Ttypename`'s own bracket alternative" -
+ * genuinely needs a SECOND token of lookahead (what
+ * comes right after `[`) to tell apart, one more than
+ * plain LALR(1) has. `variant` (a comma list of
+ * `typecast`s - always a TYPE) can NEVER start with a
+ * raw integer/character constant (`Tconst`) - so
+ * `[` immediately followed by `Tconst` is completely
+ * unambiguous: it can only be a real array size,
+ * never a variant instantiation, no matter what
+ * follows after that. Peeking one token further
+ * (`k[1]`) and, when it really is `Tconst`, relabels
+ * THIS `[` as a distinct token (`Tarraylb`, parl.y's
+ * own new `arg: xtname Tarraylb zexpr ']'`
+ * alternative) that the existing `Ttypename '['
+ * variant ']'` rule never uses - resolved entirely in
+ * the lexer, same technique as `struct Tag`/`Typename
+ * check`/`enum Tag` above, not a grammar-level
+ * `%expect` bump (this project's own established
+ * discipline throughout the current implementation: a genuine
+ * ambiguity gets DISAMBIGUATED, never just silenced).
+ * Anything else after `[` (an identifier, another
+ * type keyword, ...) replays `k`/`k[1]` completely
+ * unchanged - still exactly as ambiguous/unsupported
+ * as before this fix for every shape that isn't a
+ * bare constant, deliberately: this port has no real
+ * trigger for those yet, so it doesn't guess.
+ *
+ * `k[1].t == ']'` (completely EMPTY brackets, `gid_t []`
+ * - musl's own real <unistd.h>, `int getgroups(int,
+ * gid_t []);`) is just as unambiguous, for a
+ * different reason: `variant` can NEVER be empty
+ * (`variant: typecast | typecast ',' variant`, no
+ * empty alternative) and neither can `Tchannel '('
+ * variant ')' bufdim`'s own `bufdim` (`'[' expr ']'`
+ * - `expr`, not `zexpr`, never empty either) - the
+ * OTHER real conflict `bison -Wcounterexamples`
+ * found once this fix's own first version added
+ * competition for `[` right after `xtname` (2 new
+ * conflicts that time, not 1: `variant` and
+ * `bufdim`). Reclassified to ITS OWN distinct token,
+ * `Tarrayelb` - reusing `Tarraylb` here would be
+ * wrong: `parl.y`'s `Tarraylb` alternative always
+ * expects a `Tconst` right after it, which an empty
+ * pair never has.
+ */
+static void
+arraybracket(Token *k)
+{
+	readtoken(k + 1);
+	if(k[1].t == Tconst || (cmode && k[1].t == Tid))
+		k->t = Tarraylb;
+	else if(k[1].t == ']')
+		k->t = Tarrayelb;
+}
+
+/* k is a C width or sign keyword, k[1] another such keyword. */
+static void
+typewords(Token *k)
+{
+	/*
+	 * `unsigned short [3]` itself, not the simpler
+	 * single-keyword `short [3]`/`int [3]` the `k[1].t ==
+	 * '['` branch just above already covers on its own:
+	 * a combinable C width/sign modifier (`unsigned`)
+	 * immediately followed by ANOTHER one (`short`) -
+	 * `k[1]` here is the second keyword, still one token
+	 * short of the `[` this whole fix cares about.
+	 * Pushing `k[1]` back the plain, unchanged way (this
+	 * block's own final `else` fallback, further below)
+	 * would lose the chance: once repopped from
+	 * `pushtok[]/pushval[]` on a LATER call to this
+	 * function, `npush > 0`'s own early `return t;`
+	 * (top of this function) skips this entire lookahead
+	 * block, and `short` would never get its OWN peek
+	 * done at all despite being one of this same block's
+	 * own trigger tokens. Peeking one MORE token (`k[2]`)
+	 * here instead, before ever committing to a plain
+	 * pushback, gives `short` the exact same treatment
+	 * it would have gotten as a fresh `k` - only one
+	 * extra combinable keyword handled (matching this
+	 * exact real trigger, `unsigned short` - a third
+	 * combinable keyword, `unsigned long long [3]`, has
+	 * no real trigger yet and would need widening this
+	 * same way, not guessed ahead of one).
+	 */
+	readtoken(k + 2);
+	if(k[2].t == '[') {
+		arraybracket(k + 2);
+		pushback(k + 1, 3);
+	} else if(k[2].t == Tclong || k[2].t == Tcshort || k[2].t == Tcunsigned ||
+	          k[2].t == Tcsigned || k[2].t == Tint || k[2].t == Tchar) {
+		/* `unsigned long long [2]`: a third keyword before `[` */
+		readtoken(k + 3);
+		if(k[3].t == '[') {
+			arraybracket(k + 3);
+			pushback(k + 1, 4);
+		} else
+			pushback(k + 1, 3);
+	} else
+		pushback(k + 1, 2);
+}
+
+/*
+ * The SAME `sigaction`-vs-`struct sigaction` collision
+ * just above, one level shallower: a BARE Ttypename -
+ * `k` ITSELF, not a lookahead past some OTHER type
+ * keyword - immediately followed by `'('`, with no
+ * preceding return-type keyword at all to have
+ * triggered this whole block otherwise (`Ttypename` is
+ * already one of this block's own trigger tokens, so
+ * this reuses that same entry point rather than a
+ * separate check elsewhere). Covers a plain CALL
+ * (`exit(foo(5, &f))`) and an implicit-`int`-return
+ * declarator alike - both reach here as a bare
+ * Ttypename token first.
+ *
+ * But UNLIKE the lookahead just above, this shape is
+ * genuinely ambiguous with a real, common C idiom this
+ * project's own `vardecl` grammar already handles on
+ * purpose: `Type (name) (arglist)` - redundant parens
+ * around a plain declarator name, protecting it from a
+ * same-named macro (lua.h's own `lua_CFunction
+ * (lua_atpanic) (...)`, a function whose RETURN type
+ * is itself a Ttypename immediately followed by `(`).
+ * Both shapes start identically: Ttypename '(' Tid ...
+ * - peeking a THIRD and FOURTH token disambiguates: the
+ * redundant-parens idiom has EXACTLY one bare Tid
+ * between the parens, i.e. `Tid` immediately followed
+ * by the CLOSING `)` (`(atpanic)`); a real call/
+ * declarator use of the colliding spelling instead
+ * always has something else there - either the very
+ * first token inside isn't a Tid at all (`foo(5, ...)`,
+ * `foo(&f)`), or it IS a Tid but is NOT immediately
+ * followed by `)` (`sigaction(sig, &sa, NULL)` - `sig`
+ * is a bare Tid, but the next token is `,`, not `)` -
+ * confirmed as a real miss by one token of lookahead
+ * too few, via lua.c's own real `sigaction(sig, &sa,
+ * NULL)` call, caught by the user's own `make clean &&
+ * make`). Only the EXACT `Tid ')'` pair leaves `k` as
+ * `Ttypename` unchanged (favoring the declaration
+ * reading, the idiom actually seen in real headers);
+ * anything else downgrades `k` itself to `Tid` here,
+ * same as before. Three tokens of pushback (`k[1]`/`k[2]`/
+ * `k[3]`) - the buffer was widened from 2 to 3 slots
+ * for exactly this.
+ */
+static void
+typecall(Token *k)
+{
+	readtoken(k + 2);
+	if(k[2].t == '*') {
+		/*
+		 * `Type (*name)(arglist)` - a function-POINTER
+		 * declarator whose RETURN type (`k`, already
+		 * lexed as this same colliding Ttypename) happens
+		 * to share its spelling with an existing tag -
+		 * vix/'s own real trigger, unmodified vix (a real
+		 * text editor): `vix_pipe()`'s own `ssize_t
+		 * (*read_stdout)(void*, char*, size_t)` parameter
+		 * (vix.h). A THIRD shape alongside the two this
+		 * block already tells apart (`Type (name)
+		 * (arglist)`'s redundant parens, and a genuine
+		 * call/identifier use): unlike either of those,
+		 * the token right after the opening `'('` here is
+		 * neither `Tid` nor something call-shaped - it's
+		 * `'*'`, which real C's own grammar only ever
+		 * allows in exactly this one spot (`parl.y`'s own
+		 * `vardecl: '(' indsp Tid arrayspec ')' '('
+		 * arglist ')'` alternative, already built for a
+		 * function-pointer declarator whose base type is
+		 * an ordinary builtin keyword) - unambiguous with
+		 * no further lookahead needed, same confidence as
+		 * the `Tid ')'` case just below. `k`
+		 * (`Ttypename`) stay exactly as first lexed;
+		 * only `k[1]`/`k[2]` (the `'('`/`'*'` already
+		 * consumed peeking ahead) need replaying.
+		 */
+		pushback(k + 1, 2);
+	} else if(k[2].t == Tid) {
+		readtoken(k + 3);
+		if(k[3].t != ')')
+			asname(k);
+		pushback(k + 1, 3);
+	} else {
+		asname(k);
+		pushback(k + 1, 2);
+	}
+}
+
+/* The Ttypename k[1] after the type k. */
+static void
+typetype(Token *k)
+{
+	/*
+	 * Declarator name whose spelling equals a typedef
+	 * (C) or a tag (Alef unified namespace): `typedef int
+	 * T; int T;`, `typedef struct bar bar; struct bar {
+	 * int bar; };`, and Alef `int sigaction(...)`
+	 * after `struct sigaction`. Peek one more token;
+	 * `,`/`)`/`;`/`=`/`[`/`(` mark a declarator name.
+	 */
+	readtoken(k + 2);
+	/*
+	 * `int stat, const char *fname` - cshim/sys/stat.h's
+	 * own real trigger, real unmodified system
+	 * <lua5.4/lauxlib.h>: `luaL_fileresult(lua_State*,
+	 * int stat, const char *fname)` - the SAME
+	 * `sigaction`-style collision as this block's own
+	 * `'('` case just above (this shim's own `struct
+	 * stat {...}` - sys/stat.h - makes "stat" a real
+	 * Ttypename tag too), but as a plain PARAMETER/
+	 * variable name instead of a function's. `'('`
+	 * alone was too narrow: real C also uses a
+	 * colliding spelling as an ordinary declarator name
+	 * immediately followed by `,`/`)`/`;`/`=`/`[` (a
+	 * parameter list's own separator/terminator, a
+	 * bare declaration's terminator, an initializer, an
+	 * array bound) - every one of those tokens is
+	 * exactly as unambiguous as `'('` already was: real
+	 * C's grammar never has a bare type-specifier
+	 * immediately followed by any of them either.
+	 */
+	if(k[2].t == '(' || k[2].t == ',' || k[2].t == ')' || k[2].t == ';' ||
+	   k[2].t == '=' || k[2].t == '[')
+		asname(k + 1);
+	pushback(k + 1, 2);
+}
+
+static int
+istypeword(int t)
+{
+	switch(t) {
+	case Ttypename: case Tlint: case Tluint: case Tint: case Tuint:
+	case Tsint: case Tsuint: case Tchar: case Tfloat: case Tsfloat:
+	case Tvoid: case Tcunsigned: case Tcsigned: case Tcshort: case Tclong:
+		return 1;
+	}
+	return 0;
+}
+
+static int
+isfusedint(int t)
+{
+	return t == Tuint || t == Tsint || t == Tlint || t == Tluint || t == Tsuint;
+}
+
+static int
+iswidthword(int t)
+{
+	return t == Tcunsigned || t == Tcsigned || t == Tcshort || t == Tclong;
+}
+
+/* k is a type: what follows tells a type from a name spelled like one. */
+static int
+typeword(Token *k)
+{
+	Sym *named = k->t == Ttypename ? k->v.ltype.s : nil;
+
+	readtoken(k + 1);
+	/*
+	 * `typedef unsigned u_int, uint;` - musl's own real
+	 * <sys/types.h> (`u_int`/`uint`, `u_long`/`ulong` -
+	 * `ulong` doesn't collide, no Alef keyword spelled that
+	 * way, but `uint` does). Alef's own native FUSED integer
+	 * type names (`uint`/`sint`/`lint`/`ulint`/`usint` -
+	 * `xtname`'s own single-keyword alternatives) are
+	 * ordinary English-looking words real C reuses as
+	 * identifiers just as readily as `check` does (`uint`
+	 * specifically is an extremely common shorthand for
+	 * `unsigned int`) - this port's own reservation of them
+	 * collides sooner or later the same way.
+	 *
+	 * MUST reuse THIS block's own `k[1]` (already fetched
+	 * just above), not a separate `nextraw()` of its own: an
+	 * earlier version of this fix lived in its own standalone
+	 * block, peeking independently BEFORE this one ever ran -
+	 * for any `k[1]` that wasn't itself `,`/`;` (the common
+	 * case, `uint x;`), that block pushed `k[1]` back, then
+	 * THIS block's own `nextraw()` call fetched the NEXT raw
+	 * token instead (silently skipping over `k[1]` for good,
+	 * since both blocks write the identical `pushtok[0]`
+	 * slot) - a real, confirmed regression (`uint x[3];`
+	 * lost its own declarator name entirely, surfacing as a
+	 * downstream "syntax error near symbol '3'" instead of
+	 * anywhere near the actual corruption), caught by `make
+	 * test` (`libalef/std/rand.l`'s own real `intern uint
+	 * rng_vec[LEN];`) - fixed by folding this into the same
+	 * peek every sibling case here already shares instead.
+	 *
+	 * Peeking ONE token is enough: a real TYPE reference is
+	 * never followed directly by `,`/`;` alone (a declaration
+	 * needs at least a name after its base type) - so seeing
+	 * one of these fused keywords immediately followed by
+	 * either is unambiguous, real declarator-name use.
+	 * Deliberately narrower than that: not `)`/`='/`['` too -
+	 * `(uint)x` is a perfectly ordinary CAST using this same
+	 * real fused type; no real trigger yet for disambiguating
+	 * that shape, so it isn't guessed at here. One-shot, not
+	 * sticky like `check`'s own permanent rewrite: every
+	 * occurrence caught this way is, by construction, a
+	 * `typedef` declarator target - `newtype()` (decl.c)
+	 * already reclassifies the Sym to a real `Ttypename` once
+	 * that declaration finishes, nothing needs to remember
+	 * this past the one token it was decided for.
+	 */
+	/* Not a type list, though: `tuple(lint, int)` has one of
+	 * these types followed by a comma too, right after `(` or
+	 * `,` - where a typedef's declarator name never is. C
+	 * headers read from an Alef file still need the `;` case
+	 * (<sys/types.h>'s `typedef unsigned int uint;`). */
+	if(isfusedint(k->t) && k->v.sym != nil &&
+	   (k[1].t == ';' || (k[1].t == ',' && (cmode || (lasttok != '(' && lasttok != ','))))) {
+		k->t = Tid;
+	} else if(cmode && named != nil && k[1].t == ':') {
+		/*
+		 * Label `Name:` whose spelling equals a typedef.
+		 * Labels are a separate namespace from ordinary
+		 * identifiers; the grammar wants Tid before ':'.
+		 */
+		asname(k);
+	} else if(k[1].t == Tcheck && k[1].v.sym != nil) {
 		/*
 		 * `Typename check` - Alef's own `check` keyword (Tcheck,
 		 * parl.y's `nlstmnt: Tcheck expr info ';'`) used as a plain
@@ -2441,7 +2730,7 @@ yylex_(void)
 		 * it's really this variable's own name, not the keyword.
 		 * Peeked and, if so, overridden right here (replayed through
 		 * the same pushtok[]/pushval[] buffer every other lookahead in
-		 * this function already uses) - `check`'s own Sym (v2.sym) is
+		 * this function already uses) - `check`'s own Sym (k[1].v.sym) is
 		 * already correct for a plain Tid: rawlex()'s own new default
 		 * case, just above, populates yylval.sym for every keyword
 		 * hit, not only a plain identifier's.
@@ -2473,523 +2762,201 @@ yylex_(void)
 		 * token), the same field rawlex()'s own switch already reads
 		 * to decide what to return for every future lookup of it.
 		 */
-		if(t == Ttypename || t == Tlint || t == Tluint || t == Tint ||
-		   t == Tuint || t == Tsint || t == Tsuint || t == Tchar ||
-		   t == Tfloat || t == Tsfloat || t == Tvoid || t == Tcunsigned ||
-		   t == Tcsigned || t == Tcshort || t == Tclong){
-			t2 = nextraw(&v2);
-			/*
-			 * `typedef unsigned u_int, uint;` - musl's own real
-			 * <sys/types.h> (`u_int`/`uint`, `u_long`/`ulong` -
-			 * `ulong` doesn't collide, no Alef keyword spelled that
-			 * way, but `uint` does). Alef's own native FUSED integer
-			 * type names (`uint`/`sint`/`lint`/`ulint`/`usint` -
-			 * `xtname`'s own single-keyword alternatives) are
-			 * ordinary English-looking words real C reuses as
-			 * identifiers just as readily as `check` does (`uint`
-			 * specifically is an extremely common shorthand for
-			 * `unsigned int`) - this port's own reservation of them
-			 * collides sooner or later the same way.
-			 *
-			 * MUST reuse THIS block's own `t2`/`v2` (already fetched
-			 * just above), not a separate `nextraw()` of its own: an
-			 * earlier version of this fix lived in its own standalone
-			 * block, peeking independently BEFORE this one ever ran -
-			 * for any `t2` that wasn't itself `,`/`;` (the common
-			 * case, `uint x;`), that block pushed `t2` back, then
-			 * THIS block's own `nextraw()` call fetched the NEXT raw
-			 * token instead (silently skipping over `t2` for good,
-			 * since both blocks write the identical `pushtok[0]`
-			 * slot) - a real, confirmed regression (`uint x[3];`
-			 * lost its own declarator name entirely, surfacing as a
-			 * downstream "syntax error near symbol '3'" instead of
-			 * anywhere near the actual corruption), caught by `make
-			 * test` (`libalef/std/rand.l`'s own real `intern uint
-			 * rng_vec[LEN];`) - fixed by folding this into the same
-			 * peek every sibling case here already shares instead.
-			 *
-			 * Peeking ONE token is enough: a real TYPE reference is
-			 * never followed directly by `,`/`;` alone (a declaration
-			 * needs at least a name after its base type) - so seeing
-			 * one of these fused keywords immediately followed by
-			 * either is unambiguous, real declarator-name use.
-			 * Deliberately narrower than that: not `)`/`='/`['` too -
-			 * `(uint)x` is a perfectly ordinary CAST using this same
-			 * real fused type; no real trigger yet for disambiguating
-			 * that shape, so it isn't guessed at here. One-shot, not
-			 * sticky like `check`'s own permanent rewrite: every
-			 * occurrence caught this way is, by construction, a
-			 * `typedef` declarator target - `newtype()` (decl.c)
-			 * already reclassifies the Sym to a real `Ttypename` once
-			 * that declaration finishes, nothing needs to remember
-			 * this past the one token it was decided for.
-			 */
-			/* Not a type list, though: `tuple(lint, int)` has one of
-			 * these types followed by a comma too, right after `(` or
-			 * `,` - where a typedef's declarator name never is. C
-			 * headers read from an Alef file still need the `;` case
-			 * (<sys/types.h>'s `typedef unsigned int uint;`). */
-			if((t == Tuint || t == Tsint || t == Tlint || t == Tluint ||
-			    t == Tsuint) && v.sym != nil &&
-			   (t2 == ';' || (t2 == ',' && (cmode || (lasttok != '(' && lasttok != ','))))){
-				YYSTYPE tv;
-
-				tv = v;	/* keeps the token's position */
-				tv.sym = v.sym;
-				pushtok[0] = t2;
-				pushval[0] = v2;
-				npush = 1;
-				yylval = tv;
-				return Tid;
-			}else if(cmode && t == Ttypename && t2 == ':' && v.ltype.s != nil){
-				/*
-				 * Label `Name:` whose spelling equals a typedef.
-				 * Labels are a separate namespace from ordinary
-				 * identifiers; the grammar wants Tid before ':'.
-				 */
-				pushtok[0] = t2;
-				pushval[0] = v2;
-				npush = 1;
-				yylval.sym = v.ltype.s;
-				return Tid;
-			}else if(t2 == Tcheck && v2.sym != nil){
-				t2 = Tid;
-				v2.sym->lexval = Tid;
-				pushtok[0] = t2;
-				pushval[0] = v2;
-				npush = 1;
-			}else if(t2 == Tchar && v2.sym != nil &&
-			         strcmp(v2.sym->name, "byte") == 0){
-				/*
-				 * `char byte, ...;` / `size_t byte(...)` - the SAME
-				 * `byte`-vs-`char` collision as this file's own
-				 * `lasttok == '*'` note further up (`char *byte`),
-				 * one token closer: no `*` here at all, `byte` sits
-				 * immediately after the preceding base type (`t`)
-				 * itself, so THIS peek (already built for `check`,
-				 * just above) catches it directly instead. Sticky,
-				 * same as `check`'s own fix: `v.sym->lexval` is
-				 * `byte`'s own Sym, shared by every occurrence of
-				 * this exact spelling from here on.
-				 */
-				t2 = Tid;
-				v2.sym->lexval = Tid;
-				pushtok[0] = t2;
-				pushval[0] = v2;
-				npush = 1;
-			}else if(t2 == Ttypename && v2.ltype.s != nil){
-				/*
-				 * Declarator name whose spelling equals a typedef
-				 * (C) or a tag (Alef unified namespace): `typedef int
-				 * T; int T;`, `typedef struct bar bar; struct bar {
-				 * int bar; };`, and Alef `int sigaction(...)`
-				 * after `struct sigaction`. Peek one more token;
-				 * `,`/`)`/`;`/`=`/`[`/`(` mark a declarator name.
-				 */
-				t3 = nextraw(&v3);
-				/*
-				 * `int stat, const char *fname` - cshim/sys/stat.h's
-				 * own real trigger, real unmodified system
-				 * <lua5.4/lauxlib.h>: `luaL_fileresult(lua_State*,
-				 * int stat, const char *fname)` - the SAME
-				 * `sigaction`-style collision as this block's own
-				 * `'('` case just above (this shim's own `struct
-				 * stat {...}` - sys/stat.h - makes "stat" a real
-				 * Ttypename tag too), but as a plain PARAMETER/
-				 * variable name instead of a function's. `'('`
-				 * alone was too narrow: real C also uses a
-				 * colliding spelling as an ordinary declarator name
-				 * immediately followed by `,`/`)`/`;`/`=`/`[` (a
-				 * parameter list's own separator/terminator, a
-				 * bare declaration's terminator, an initializer, an
-				 * array bound) - every one of those tokens is
-				 * exactly as unambiguous as `'('` already was: real
-				 * C's grammar never has a bare type-specifier
-				 * immediately followed by any of them either.
-				 */
-				if(t3 == '(' || t3 == ',' || t3 == ')' || t3 == ';' ||
-				   t3 == '=' || t3 == '['){
-					YYSTYPE tv;
-
-					tv = v2;	/* keeps the token's position */
-					tv.sym = v2.ltype.s;
-					pushtok[0] = Tid;
-					pushval[0] = tv;
-				}else{
-					pushtok[0] = t2;
-					pushval[0] = v2;
-				}
-				pushtok[1] = t3;
-				pushval[1] = v3;
-				npush = 2;
-			}else if(t2 == '['){
-				/*
-				 * `builtin_tls[0]` after `struct builtin_tls { }
-				 * builtin_tls[1];` - a VALUE index on a variable
-				 * whose name equals its tag.  Prefer the instance
-				 * (value) reading over the unnamed-array-parameter
-				 * / variant-instantiation paths below.  In C mode
-				 * csymtab already classifies the object as Tid.
-				 */
-				if(!cmode && t == Ttypename && v.ltype.s != nil &&
-				   v.ltype.s->instance != nil){
-					pushtok[0] = t2;
-					pushval[0] = v2;
-					npush = 1;
-					yylval.sym = v.ltype.s;
-					return Tid;
-				}
-				/*
-				 * `unsigned short [3]` - musl's own real <stdlib.h>
-				 * (`erand48`/`nrand48`/`jrand48`/`seed48`), an
-				 * UNNAMED array function parameter with no `*` at
-				 * all: `parl.y`'s own `xtname` has a pre-existing
-				 * alternative, `Ttypename '[' variant ']'` (Alef's
-				 * native polymorphic ADT variant-instantiation
-				 * syntax, `variant`'s own rule) - a real, genuine
-				 * LALR(1) ambiguity right here (confirmed with
-				 * `bison -Wcounterexamples`, not by inspection: 4
-				 * shift/reduce conflicts found against the 2
-				 * expected, both new ones on token `[`), since after
-				 * any of this block's own trigger tokens reduces to
-				 * `xtname`, seeing `[` next could mean EITHER "start
-				 * a real array-size parameter declarator" or
-				 * "continue `Ttypename`'s own bracket alternative" -
-				 * genuinely needs a SECOND token of lookahead (what
-				 * comes right after `[`) to tell apart, one more than
-				 * plain LALR(1) has. `variant` (a comma list of
-				 * `typecast`s - always a TYPE) can NEVER start with a
-				 * raw integer/character constant (`Tconst`) - so
-				 * `[` immediately followed by `Tconst` is completely
-				 * unambiguous: it can only be a real array size,
-				 * never a variant instantiation, no matter what
-				 * follows after that. Peeking one token further
-				 * (`t3`) and, when it really is `Tconst`, relabels
-				 * THIS `[` as a distinct token (`Tarraylb`, parl.y's
-				 * own new `arg: xtname Tarraylb zexpr ']'`
-				 * alternative) that the existing `Ttypename '['
-				 * variant ']'` rule never uses - resolved entirely in
-				 * the lexer, same technique as `struct Tag`/`Typename
-				 * check`/`enum Tag` above, not a grammar-level
-				 * `%expect` bump (this project's own established
-				 * discipline throughout the current implementation: a genuine
-				 * ambiguity gets DISAMBIGUATED, never just silenced).
-				 * Anything else after `[` (an identifier, another
-				 * type keyword, ...) replays `t2`/`t3` completely
-				 * unchanged - still exactly as ambiguous/unsupported
-				 * as before this fix for every shape that isn't a
-				 * bare constant, deliberately: this port has no real
-				 * trigger for those yet, so it doesn't guess.
-				 *
-				 * `t3 == ']'` (completely EMPTY brackets, `gid_t []`
-				 * - musl's own real <unistd.h>, `int getgroups(int,
-				 * gid_t []);`) is just as unambiguous, for a
-				 * different reason: `variant` can NEVER be empty
-				 * (`variant: typecast | typecast ',' variant`, no
-				 * empty alternative) and neither can `Tchannel '('
-				 * variant ')' bufdim`'s own `bufdim` (`'[' expr ']'`
-				 * - `expr`, not `zexpr`, never empty either) - the
-				 * OTHER real conflict `bison -Wcounterexamples`
-				 * found once this fix's own first version added
-				 * competition for `[` right after `xtname` (2 new
-				 * conflicts that time, not 1: `variant` and
-				 * `bufdim`). Reclassified to ITS OWN distinct token,
-				 * `Tarrayelb` - reusing `Tarraylb` here would be
-				 * wrong: `parl.y`'s `Tarraylb` alternative always
-				 * expects a `Tconst` right after it, which an empty
-				 * pair never has.
-				 */
-				t3 = nextraw(&v3);
-				if(t3 == Tconst || (cmode && t3 == Tid)){
-					pushtok[0] = Tarraylb;
-					pushval[0] = v2;
-				}else if(t3 == ']'){
-					pushtok[0] = Tarrayelb;
-					pushval[0] = v2;
-				}else{
-					pushtok[0] = t2;
-					pushval[0] = v2;
-				}
-				pushtok[1] = t3;
-				pushval[1] = v3;
-				npush = 2;
-			}else if(t2 == Tcunsigned || t2 == Tcsigned ||
-			         t2 == Tcshort || t2 == Tclong ||
-			         ((t == Tcunsigned || t == Tcsigned || t == Tcshort || t == Tclong) &&
-			          t2 == Tchar)){
-				/*
-				 * `unsigned short [3]` itself, not the simpler
-				 * single-keyword `short [3]`/`int [3]` the `t2 ==
-				 * '['` branch just above already covers on its own:
-				 * a combinable C width/sign modifier (`unsigned`)
-				 * immediately followed by ANOTHER one (`short`) -
-				 * `t2` here is the second keyword, still one token
-				 * short of the `[` this whole fix cares about.
-				 * Pushing `t2` back the plain, unchanged way (this
-				 * block's own final `else` fallback, further below)
-				 * would lose the chance: once repopped from
-				 * `pushtok[]/pushval[]` on a LATER call to this
-				 * function, `npush > 0`'s own early `return t;`
-				 * (top of this function) skips this entire lookahead
-				 * block, and `short` would never get its OWN peek
-				 * done at all despite being one of this same block's
-				 * own trigger tokens. Peeking one MORE token (`t3`)
-				 * here instead, before ever committing to a plain
-				 * pushback, gives `short` the exact same treatment
-				 * it would have gotten as a fresh `t` - only one
-				 * extra combinable keyword handled (matching this
-				 * exact real trigger, `unsigned short` - a third
-				 * combinable keyword, `unsigned long long [3]`, has
-				 * no real trigger yet and would need widening this
-				 * same way, not guessed ahead of one).
-				 */
-				t3 = nextraw(&v3);
-				if(t3 == '['){
-					t4 = nextraw(&v4);
-					if(t4 == Tconst || (cmode && t4 == Tid)){
-						pushtok[0] = t2;
-						pushval[0] = v2;
-						pushtok[1] = Tarraylb;
-						pushval[1] = v3;
-						pushtok[2] = t4;
-						pushval[2] = v4;
-					}else if(t4 == ']'){
-						pushtok[0] = t2;
-						pushval[0] = v2;
-						pushtok[1] = Tarrayelb;
-						pushval[1] = v3;
-						pushtok[2] = t4;
-						pushval[2] = v4;
-					}else{
-						pushtok[0] = t2;
-						pushval[0] = v2;
-						pushtok[1] = t3;
-						pushval[1] = v3;
-						pushtok[2] = t4;
-						pushval[2] = v4;
-					}
-					npush = 3;
-				}else if(t3 == Tclong || t3 == Tcshort || t3 == Tcunsigned ||
-				         t3 == Tcsigned || t3 == Tint || t3 == Tchar){
-					/* `unsigned long long [2]`: a third keyword before `[` */
-					t4 = nextraw(&v4);
-					pushtok[0] = t2;
-					pushval[0] = v2;
-					pushtok[1] = t3;
-					pushval[1] = v3;
-					if(t4 == '['){
-						int t5;
-						YYSTYPE v5;
-
-						t5 = nextraw(&v5);
-						pushtok[2] = (t5 == Tconst || (cmode && t5 == Tid)) ? Tarraylb : t4;
-						pushval[2] = v4;
-						pushtok[3] = t5;
-						pushval[3] = v5;
-						npush = 4;
-					}else{
-						pushtok[2] = t4;
-						pushval[2] = v4;
-						npush = 3;
-					}
-				}else{
-					pushtok[0] = t2;
-					pushval[0] = v2;
-					pushtok[1] = t3;
-					pushval[1] = v3;
-					npush = 2;
-				}
-			}else if(!cmode && t == Ttypename && t2 == '(' && v.ltype.s != nil){
-				/*
-				 * The SAME `sigaction`-vs-`struct sigaction` collision
-				 * just above, one level shallower: a BARE Ttypename -
-				 * `t` ITSELF, not a lookahead past some OTHER type
-				 * keyword - immediately followed by `'('`, with no
-				 * preceding return-type keyword at all to have
-				 * triggered this whole block otherwise (`Ttypename` is
-				 * already one of this block's own trigger tokens, so
-				 * this reuses that same entry point rather than a
-				 * separate check elsewhere). Covers a plain CALL
-				 * (`exit(foo(5, &f))`) and an implicit-`int`-return
-				 * declarator alike - both reach here as a bare
-				 * Ttypename token first.
-				 *
-				 * But UNLIKE the lookahead just above, this shape is
-				 * genuinely ambiguous with a real, common C idiom this
-				 * project's own `vardecl` grammar already handles on
-				 * purpose: `Type (name) (arglist)` - redundant parens
-				 * around a plain declarator name, protecting it from a
-				 * same-named macro (lua.h's own `lua_CFunction
-				 * (lua_atpanic) (...)`, a function whose RETURN type
-				 * is itself a Ttypename immediately followed by `(`).
-				 * Both shapes start identically: Ttypename '(' Tid ...
-				 * - peeking a THIRD and FOURTH token disambiguates: the
-				 * redundant-parens idiom has EXACTLY one bare Tid
-				 * between the parens, i.e. `Tid` immediately followed
-				 * by the CLOSING `)` (`(atpanic)`); a real call/
-				 * declarator use of the colliding spelling instead
-				 * always has something else there - either the very
-				 * first token inside isn't a Tid at all (`foo(5, ...)`,
-				 * `foo(&f)`), or it IS a Tid but is NOT immediately
-				 * followed by `)` (`sigaction(sig, &sa, NULL)` - `sig`
-				 * is a bare Tid, but the next token is `,`, not `)` -
-				 * confirmed as a real miss by one token of lookahead
-				 * too few, via lua.c's own real `sigaction(sig, &sa,
-				 * NULL)` call, caught by the user's own `make clean &&
-				 * make`). Only the EXACT `Tid ')'` pair leaves `t` as
-				 * `Ttypename` unchanged (favoring the declaration
-				 * reading, the idiom actually seen in real headers);
-				 * anything else downgrades `t` itself to `Tid` here,
-				 * same as before. Three tokens of pushback (`t2`/`t3`/
-				 * `t4`) - the buffer was widened from 2 to 3 slots
-				 * for exactly this.
-				 */
-				t3 = nextraw(&v3);
-				if(t3 == '*'){
-					/*
-					 * `Type (*name)(arglist)` - a function-POINTER
-					 * declarator whose RETURN type (`t`/`v`, already
-					 * lexed as this same colliding Ttypename) happens
-					 * to share its spelling with an existing tag -
-					 * vix/'s own real trigger, unmodified vix (a real
-					 * text editor): `vix_pipe()`'s own `ssize_t
-					 * (*read_stdout)(void*, char*, size_t)` parameter
-					 * (vix.h). A THIRD shape alongside the two this
-					 * block already tells apart (`Type (name)
-					 * (arglist)`'s redundant parens, and a genuine
-					 * call/identifier use): unlike either of those,
-					 * the token right after the opening `'('` here is
-					 * neither `Tid` nor something call-shaped - it's
-					 * `'*'`, which real C's own grammar only ever
-					 * allows in exactly this one spot (`parl.y`'s own
-					 * `vardecl: '(' indsp Tid arrayspec ')' '('
-					 * arglist ')'` alternative, already built for a
-					 * function-pointer declarator whose base type is
-					 * an ordinary builtin keyword) - unambiguous with
-					 * no further lookahead needed, same confidence as
-					 * the `Tid ')'` case just below. `t`/`v`
-					 * (`Ttypename`) stay exactly as first lexed;
-					 * only `t2`/`t3` (the `'('`/`'*'` already
-					 * consumed peeking ahead) need replaying.
-					 */
-					pushtok[0] = t2;
-					pushval[0] = v2;
-					pushtok[1] = t3;
-					pushval[1] = v3;
-					npush = 2;
-				}else if(t3 == Tid){
-					t4 = nextraw(&v4);
-					if(t4 == ')'){
-						pushtok[0] = t2;
-						pushval[0] = v2;
-						pushtok[1] = t3;
-						pushval[1] = v3;
-						pushtok[2] = t4;
-						pushval[2] = v4;
-						npush = 3;
-					}else{
-						YYSTYPE tv;
-
-						tv = v;	/* keeps the token's position */
-						tv.sym = v.ltype.s;
-						pushtok[0] = t2;
-						pushval[0] = v2;
-						pushtok[1] = t3;
-						pushval[1] = v3;
-						pushtok[2] = t4;
-						pushval[2] = v4;
-						npush = 3;
-						yylval = tv;
-						return Tid;
-					}
-				}else{
-					YYSTYPE tv;
-
-					tv = v;	/* keeps the token's position */
-					tv.sym = v.ltype.s;
-					pushtok[0] = t2;
-					pushval[0] = v2;
-					pushtok[1] = t3;
-					pushval[1] = v3;
-					npush = 2;
-					yylval = tv;
-					return Tid;
-				}
-			}else if(!cmode && t == Ttypename && v.ltype.s != nil &&
-			         ((lasttok == '&' && t2 == ')') ||
-			          (Scope != 0 && t2 == '.'))){
-				/*
-				 * `localtime_r(&state, &tm)` - vix/'s own real, narrow
-				 * trigger, unmodified (vix-cmds.c's own `struct tm tm;`
-				 * local, whose variable name collides with its own
-				 * struct's tag - Alef's unified namespace, same story
-				 * as every other tag/ordinary collision in this file).
-				 * A BARE Ttypename token - `t` itself - immediately
-				 * preceded by `&` (`lasttok`) and immediately followed
-				 * by `)` (`t2`) can only be a plain identifier
-				 * reference: real C's own grammar never lets `&`
-				 * (address-of) apply to a bare TYPE name at all, so
-				 * `&Typename` is unambiguous, unlike a bare
-				 * `Typename)` alone would be (`sizeof(U)`,
-				 * tests/native/struct_tail_padding.l's own real,
-				 * unmodified trigger for why THIS check specifically
-				 * needs `lasttok=='&'`, not merely "not `struct`/
-				 * `union`" - a typedef'd name inside a plain, unadorned
-				 * `(...)`, sizeof's own case, is genuinely ambiguous
-				 * with a colliding variable passed as a bare call
-				 * argument by ONE token of lookahead alone).
-				 *
-				 * `Scope != 0 && t2 == '.'` - member access on a
-				 * colliding local (`stat.st_mode = 5;`, vix/'s own
-				 * real, unmodified SECOND trigger, vix-lua.c's own
-				 * `struct stat stat = text_stat(file->text);`) -
-				 * deliberately guarded on `Scope` (decl.c's own
-				 * block-nesting depth, already visible here via
-				 * globl.h - `enterblock()`/`leaveblock()`'s own mid-
-				 * rule actions keep it current well ahead of any
-				 * token this far into a function body) rather than
-				 * accepting a bare `.` unconditionally: Alef's OWN
-				 * native ADT method syntax (`Typename.method`,
-				 * samples/11_adt.l's own real `Vec.init(Vec *v) {
-				 * ... }`) is the identical lookahead shape, but ONLY
-				 * ever appears at Scope 0 (a method DEFINITION is
-				 * always its own top-level declaration, never nested
-				 * inside another function's body) - `Scope != 0`
-				 * rules it out exactly where it could ever actually
-				 * occur, without narrowing the real, confirmed `.`
-				 * trigger at all.
-				 *
-				 * Deliberately still NOT a bare `,`/`;` continuation
-				 * either way - genuinely ambiguous with a real,
-				 * legitimate type reference in a way neither `)` nor
-				 * `.` are (this file's own `Point;` unnamed-`aggr`-
-				 * member counter-example, `inaggrbody()`'s own note),
-				 * and no real trigger has needed it yet. Reclassified
-				 * one-shot, the same mechanism as every other
-				 * collision in this file (the Sym's own `lexval` left
-				 * untouched - `struct tm`/`struct stat` elsewhere in
-				 * the same file still needs to lex as `Ttypename`).
-				 */
-				YYSTYPE tv;
-
-				tv = v;	/* keeps the token's position */
-				tv.sym = v.ltype.s;
-				pushtok[0] = t2;
-				pushval[0] = v2;
-				npush = 1;
-				yylval = tv;
-				return Tid;
-			}else{
-				pushtok[0] = t2;
-				pushval[0] = v2;
-				npush = 1;
-			}
+		k[1].t = Tid;
+		k[1].v.sym->lexval = Tid;
+	} else if(k[1].t == Tchar && k[1].v.sym != nil &&
+	          strcmp(k[1].v.sym->name, "byte") == 0) {
+		/*
+		 * `char byte, ...;` / `size_t byte(...)` - the SAME
+		 * `byte`-vs-`char` collision as this file's own
+		 * `lasttok == '*'` note further up (`char *byte`),
+		 * one token closer: no `*` here at all, `byte` sits
+		 * immediately after the preceding base type (`k`)
+		 * itself, so THIS peek (already built for `check`,
+		 * just above) catches it directly instead. Sticky,
+		 * same as `check`'s own fix: `k->v.sym->lexval` is
+		 * `byte`'s own Sym, shared by every occurrence of
+		 * this exact spelling from here on.
+		 */
+		k[1].t = Tid;
+		k[1].v.sym->lexval = Tid;
+	} else if(k[1].t == Ttypename && k[1].v.ltype.s != nil) {
+		typetype(k);
+		return answer(k);
+	} else if(k[1].t == '[') {
+		/*
+		 * `builtin_tls[0]` after `struct builtin_tls { }
+		 * builtin_tls[1];` - a VALUE index on a variable
+		 * whose name equals its tag.  Prefer the instance
+		 * (value) reading over the unnamed-array-parameter
+		 * / variant-instantiation paths below.  In C mode
+		 * csymtab already classifies the object as Tid.
+		 */
+		if(!cmode && named != nil && named->instance != nil)
+			asname(k);
+		else {
+			arraybracket(k + 1);
+			pushback(k + 1, 2);
+			return answer(k);
 		}
-		yylval = v;
-		return t;
+	} else if(iswidthword(k[1].t) || (iswidthword(k->t) && k[1].t == Tchar)) {
+		typewords(k);
+		return answer(k);
+	} else if(!cmode && named != nil && k[1].t == '(') {
+		typecall(k);
+		return answer(k);
+	} else if(!cmode && named != nil &&
+	          ((lasttok == '&' && k[1].t == ')') || (Scope != 0 && k[1].t == '.'))) {
+		/*
+		 * `localtime_r(&state, &tm)` - vix/'s own real, narrow
+		 * trigger, unmodified (vix-cmds.c's own `struct tm tm;`
+		 * local, whose variable name collides with its own
+		 * struct's tag - Alef's unified namespace, same story
+		 * as every other tag/ordinary collision in this file).
+		 * A BARE Ttypename token - `k` itself - immediately
+		 * preceded by `&` (`lasttok`) and immediately followed
+		 * by `)` (`k[1]`) can only be a plain identifier
+		 * reference: real C's own grammar never lets `&`
+		 * (address-of) apply to a bare TYPE name at all, so
+		 * `&Typename` is unambiguous, unlike a bare
+		 * `Typename)` alone would be (`sizeof(U)`,
+		 * tests/native/struct_tail_padding.l's own real,
+		 * unmodified trigger for why THIS check specifically
+		 * needs `lasttok=='&'`, not merely "not `struct`/
+		 * `union`" - a typedef'd name inside a plain, unadorned
+		 * `(...)`, sizeof's own case, is genuinely ambiguous
+		 * with a colliding variable passed as a bare call
+		 * argument by ONE token of lookahead alone).
+		 *
+		 * `Scope != 0 && t2 == '.'` - member access on a
+		 * colliding local (`stat.st_mode = 5;`, vix/'s own
+		 * real, unmodified SECOND trigger, vix-lua.c's own
+		 * `struct stat stat = text_stat(file->text);`) -
+		 * deliberately guarded on `Scope` (decl.c's own
+		 * block-nesting depth, already visible here via
+		 * globl.h - `enterblock()`/`leaveblock()`'s own mid-
+		 * rule actions keep it current well ahead of any
+		 * token this far into a function body) rather than
+		 * accepting a bare `.` unconditionally: Alef's OWN
+		 * native ADT method syntax (`Typename.method`,
+		 * samples/11_adt.l's own real `Vec.init(Vec *v) {
+		 * ... }`) is the identical lookahead shape, but ONLY
+		 * ever appears at Scope 0 (a method DEFINITION is
+		 * always its own top-level declaration, never nested
+		 * inside another function's body) - `Scope != 0`
+		 * rules it out exactly where it could ever actually
+		 * occur, without narrowing the real, confirmed `.`
+		 * trigger at all.
+		 *
+		 * Deliberately still NOT a bare `,`/`;` continuation
+		 * either way - genuinely ambiguous with a real,
+		 * legitimate type reference in a way neither `)` nor
+		 * `.` are (this file's own `Point;` unnamed-`aggr`-
+		 * member counter-example, `inaggrbody()`'s own note),
+		 * and no real trigger has needed it yet. Reclassified
+		 * one-shot, the same mechanism as every other
+		 * collision in this file (the Sym's own `lexval` left
+		 * untouched - `struct tm`/`struct stat` elsewhere in
+		 * the same file still needs to lex as `Ttypename`).
+		 */
+		asname(k);
 	}
+	pushback(k + 1, 1);
+	return answer(k);
+}
 
-	t2 = nextraw(&v2);
+/* The tag k, met here first: a type from now on, its body to come. */
+static void
+newtag(Token *k)
+{
+	Sym *s = k->v.sym;
+
+	s->lexval = Ttypename;
+	s->ltype = abt(TXXX);
+	s->ltype->sym = s;
+	mktypename(s, &k->v);
+	k->t = Ttypename;
+}
+
+/* `struct k[1]`, k[1] not known as a type. */
+static int
+freshtag(Token *k)
+{
+	readtoken(k + 2);
+	if(k[2].t == Tid || k[2].t == '*') {
+		/*
+		 * `struct Tag Alias` (Tid) or `struct Tag
+		 * *name` (`*` - real C's everyday opaque-
+		 * pointer-field/parameter/variable pattern,
+		 * `struct CallInfo *i_ci;` and the like,
+		 * never given a body anywhere in the file
+		 * that uses it this way) - Tag forward-
+		 * declared inline, right now, same as decl's
+		 * own bare Taggregate/Tunion Tid ';' rule.
+		 */
+		newtag(k + 1);
+		pushback(k + 2, 1);
+		return answer(k + 1);
+	}
+	/*
+	 * `struct Tag { members } ...` where Tag is
+	 * fresh - forward-declared right here too
+	 * (same TXXX placeholder as the two cases
+	 * above), but UNLIKE them, Taggregate/Tunion
+	 * itself is NOT dropped: replaying the tag as
+	 * Ttypename (instead of raw Tid) ahead of the
+	 * `{` is all that's needed, since `ztag`
+	 * (typespec's, and ztname's own mirror
+	 * alternative in parl.y) already knows how to
+	 * consume a Ttypename tag directly - this is
+	 * what lets `typedef union Tag { members }
+	 * Alias;` (real C's `typedef union Value {...}
+	 * Value;`, lobject.h) parse via a NEW,
+	 * unambiguous ztname alternative keyed on
+	 * Ttypename (Tid right after Taggregate is
+	 * what was genuinely ambiguous - see the
+	 * second case's own port note - Ttypename
+	 * there is not, nothing else in ztname's
+	 * reachable states shifts on it). Changes
+	 * nothing for the plain, non-typedef `struct
+	 * Tag { members };` case (decl's own typespec
+	 * path already accepted a Ttypename tag here
+	 * too): buildtype()'s redeclaration check
+	 * already exempts TXXX (see the file header),
+	 * so pre-marking it here, redundantly re-marked
+	 * moments later by typespec's own mark action,
+	 * is harmless either way.
+	 */
+	if(k[2].t == '{')
+		newtag(k + 1);
+	pushback(k + 1, 2);
+	return answer(k);
+}
+
+/*
+ * Tset (real C's `enum` - lex.c's own keyword table maps it
+ * straight onto Alef's native `set`) joins Taggregate/Tunion here
+ * too: `enum Tag` needs the exact same "bare reference to an
+ * already-declared tag" collapse (real C's `cast(enum OpMode,
+ * ...)`, lopcodes.h, reached again long after `enum OpMode
+ * {...};` first declared it - lopcodes.c) and the exact same
+ * "fresh tag, body follows" replay (real C's `typedef enum Tag
+ * {...} Tag;`, lcode.h's `BinOpr`/`UnOpr`, lstrlib.c's
+ * `KOption`), for the same underlying reason: unlike
+ * struct/union, a C enum can never be forward-declared without a
+ * body (no such thing as an incomplete enum), so every occurrence
+ * of `enum Tag` this port has actually hit is one of these two
+ * shapes, never the opaque-pointer-to-incomplete-type shape
+ * struct/union also handle above (harmless if it ever were: the
+ * `Tid`/`*`-after-fresh-tag branch below is generic, not
+ * struct/union-specific, and Alef's own native `set` has no
+ * samples/tests exercising a bare `set Tag;` reference today to
+ * regress).
+ */
+static int
+structword(Token *k)
+{
+	readtoken(k + 1);
 	/*
 	 * `struct tm *tm` ... `struct tm new;`: the parameter/variable
 	 * `tm` demoted the tag's Sym to a plain Tid (C keeps tags and
@@ -2999,189 +2966,160 @@ yylex_(void)
 	 * reclassify it (one-shot; lexval untouched) instead of taking the
 	 * "fresh tag, forward-declare it" path below and clobbering it.
 	 */
-	if(!cmode && t2 == Tid && v2.sym != nil && v2.sym->ltype != nil) {
-		mktypename(v2.sym, &v2);
-		t2 = Ttypename;
+	if(!cmode && k[1].t == Tid && k[1].v.sym != nil && k[1].v.sym->ltype != nil) {
+		mktypename(k[1].v.sym, &k[1].v);
+		k[1].t = Ttypename;
 	}
-	if(t2 != Ttypename) {
-		if(t2 == Tid) {
-			t3 = nextraw(&v3);
-			if(t3 == Tid || t3 == '*') {
-				/*
-				 * `struct Tag Alias` (Tid) or `struct Tag
-				 * *name` (`*` - real C's everyday opaque-
-				 * pointer-field/parameter/variable pattern,
-				 * `struct CallInfo *i_ci;` and the like,
-				 * never given a body anywhere in the file
-				 * that uses it this way) - Tag forward-
-				 * declared inline, right now, same as decl's
-				 * own bare Taggregate/Tunion Tid ';' rule.
-				 */
-				Sym *s = v2.sym;
-
-				s->lexval = Ttypename;
-				s->ltype = abt(TXXX);
-				s->ltype->sym = s;
-				mktypename(s, &v2);
-
-				pushtok[0] = t3;
-				pushval[0] = v3;
-				npush = 1;
-				yylval = v2;
-				return Ttypename;
-			}
-			if(t3 == '{') {
-				/*
-				 * `struct Tag { members } ...` where Tag is
-				 * fresh - forward-declared right here too
-				 * (same TXXX placeholder as the two cases
-				 * above), but UNLIKE them, Taggregate/Tunion
-				 * itself is NOT dropped: replaying the tag as
-				 * Ttypename (instead of raw Tid) ahead of the
-				 * `{` is all that's needed, since `ztag`
-				 * (typespec's, and ztname's own mirror
-				 * alternative in parl.y) already knows how to
-				 * consume a Ttypename tag directly - this is
-				 * what lets `typedef union Tag { members }
-				 * Alias;` (real C's `typedef union Value {...}
-				 * Value;`, lobject.h) parse via a NEW,
-				 * unambiguous ztname alternative keyed on
-				 * Ttypename (Tid right after Taggregate is
-				 * what was genuinely ambiguous - see the
-				 * second case's own port note - Ttypename
-				 * there is not, nothing else in ztname's
-				 * reachable states shifts on it). Changes
-				 * nothing for the plain, non-typedef `struct
-				 * Tag { members };` case (decl's own typespec
-				 * path already accepted a Ttypename tag here
-				 * too): buildtype()'s redeclaration check
-				 * already exempts TXXX (see the file header),
-				 * so pre-marking it here, redundantly re-marked
-				 * moments later by typespec's own mark action,
-				 * is harmless either way.
-				 */
-				Sym *s = v2.sym;
-
-				s->lexval = Ttypename;
-				s->ltype = abt(TXXX);
-				s->ltype->sym = s;
-				mktypename(s, &v2);
-
-				pushtok[0] = Ttypename;
-				pushval[0] = v2;
-				pushtok[1] = t3;
-				pushval[1] = v3;
-				npush = 2;
-				yylval = v;
-				return t;
-			}
-			/* not two identifiers in a row, nor a body, after
-			 * all - replay t2 then t3, in that order, before
-			 * scanning more */
-			pushtok[0] = t2;
-			pushval[0] = v2;
-			pushtok[1] = t3;
-			pushval[1] = v3;
-			npush = 2;
-			yylval = v;
-			return t;
-		}
-		pushtok[0] = t2;
-		pushval[0] = v2;
-		npush = 1;
-		yylval = v;
-		return t;
+	if(k[1].t == Tid)
+		return freshtag(k);
+	if(k[1].t != Ttypename) {
+		pushback(k + 1, 1);
+		return answer(k);
 	}
 
-	t3 = nextraw(&v3);
-	if(t3 == '{') {
-		pushtok[0] = t2;
-		pushval[0] = v2;
-		pushtok[1] = t3;
-		pushval[1] = v3;
-		npush = 2;
-		yylval = v;
-		return t;
+	readtoken(k + 2);
+	if(k[2].t == '{') {
+		pushback(k + 1, 2);
+		return answer(k);
 	}
 
+	if(k[2].t == Ttypename && k[2].v.ltype.s == k[1].v.sym) {
+		/*
+		 * `typedef struct Tag Tag;` (real C's `typedef struct CallInfo
+		 * CallInfo;`, lstate.h) reached HERE rather than case 1's own
+		 * same-shape handling above (`Taggregate Tid`/`*`, t2 still
+		 * fresh Tid there) precisely because Tag was ALREADY a known
+		 * Ttypename by the time this typedef is seen - a bare `struct
+		 * Tag *field;` opaque-pointer reference earlier in the same
+		 * file (lua.h's lua_Debug.i_ci, for CallInfo) already forward-
+		 * declared it, so t2 (the tag occurrence right after
+		 * Taggregate/Tunion) resolves straight to Ttypename instead of
+		 * Tid, skipping case 1 entirely. t3 (the alias occurrence -
+		 * same spelling, same Sym*) resolves to Ttypename too, for the
+		 * exact same reason - but an alias binding needs a plain Tid
+		 * (vardecl has no alternative that accepts a Ttypename; adding
+		 * one reopens the ambiguity nextistid()'s own note in parl.y
+		 * already explains). Unlike that WITH-BODY case, there's no
+		 * parser action running between the tag and alias occurrences
+		 * here to call nextistid() from, and it wouldn't help anyway:
+		 * this token is about to be *replayed* from the pushback queue,
+		 * not freshly resolved through numsym()'s dispatch (nextistid()
+		 * only intercepts the latter) - so it's corrected right here,
+		 * at the only point that ever sees both occurrences together.
+		 */
+		k[2].t = Tid;
+		k[2].v.sym = k[1].v.sym;
+	} else if(k[2].t == '[') {
+		/*
+		 * `int futimens(int, const struct timespec [2]);` - musl's own
+		 * real <sys/stat.h> - an UNNAMED array function parameter (the
+		 * same real gap `Tarraylb`/`Tarrayelb`'s own notes above cover in
+		 * full) whose base type is a bare STRUCT TAG REFERENCE, not a
+		 * scalar keyword or a typedef name. Confirmed with gdb (a real
+		 * token-by-token trace, not by inspection) to be a genuinely
+		 * SEPARATE call site: this whole function - not the `k->t == Ttypename
+		 * || t == Tlint || ...` block further up in yylex_() - is what
+		 * decides `struct Tag`'s own fate when Tag is ALREADY a known type
+		 * (`k[1].t == Ttypename` at the top of this same function): a bare
+		 * reference collapses `Taggregate`+`Ttypename` down to just
+		 * `Ttypename`, returned right here, with `k[2]` (whatever comes
+		 * right after the tag - `*`, a name, or - this exact gap - `[`)
+		 * queued for the NEXT call. That NEXT call retrieves `k[2]` through
+		 * `yylex_()`'s own `npush > 0` fast path at the very top of the
+		 * function, which returns immediately WITHOUT ever reaching the
+		 * `k->t == Ttypename || ...` block below - so a `[` sitting in `k[2]`
+		 * here needed its OWN copy of the exact same disambiguation, not a
+		 * shared one: by the time execution ever reaches that later block,
+		 * this specific `[` has already left the building.
+		 */
+		arraybracket(k + 2);
+		pushback(k + 2, 2);
+		return answer(k + 1);
+	}
+	pushback(k + 2, 1);
+	return answer(k + 1);
+}
+
+static int
+yylex_(void)
+{
+	Token k[5];	/* the token, and those read ahead to tell what it is */
+
+	if(npush > 0)
+		return poptoken();
+
+	readtoken(k);
+	if(tagarmed) {
+		tagarmed = 0;
+		repeatedtag(k);
+	}
 	/*
-	 * `typedef struct Tag Tag;` (real C's `typedef struct CallInfo
-	 * CallInfo;`, lstate.h) reached HERE rather than case 1's own
-	 * same-shape handling above (`Taggregate Tid`/`*`, t2 still
-	 * fresh Tid there) precisely because Tag was ALREADY a known
-	 * Ttypename by the time this typedef is seen - a bare `struct
-	 * Tag *field;` opaque-pointer reference earlier in the same
-	 * file (lua.h's lua_Debug.i_ci, for CallInfo) already forward-
-	 * declared it, so t2 (the tag occurrence right after
-	 * Taggregate/Tunion) resolves straight to Ttypename instead of
-	 * Tid, skipping case 1 entirely. t3 (the alias occurrence -
-	 * same spelling, same Sym*) resolves to Ttypename too, for the
-	 * exact same reason - but an alias binding needs a plain Tid
-	 * (vardecl has no alternative that accepts a Ttypename; adding
-	 * one reopens the ambiguity nextistid()'s own note in parl.y
-	 * already explains). Unlike that WITH-BODY case, there's no
-	 * parser action running between the tag and alias occurrences
-	 * here to call nextistid() from, and it wouldn't help anyway:
-	 * this token is about to be *replayed* from the pushback queue,
-	 * not freshly resolved through numsym()'s dispatch (nextistid()
-	 * only intercepts the latter) - so it's corrected right here,
-	 * at the only point that ever sees both occurrences together.
+	 * `char *byte`/`uint8_t *byte` - vix/'s own real trigger (a
+	 * large, unmodified real C editor): `byte` is BOTH Alef's own
+	 * synonym for `char` (lex.c's own keyword table: `{"byte",
+	 * Tchar}`, same token as real `char` itself - see cshim/stdint.h's
+	 * own `typedef byte uint8_t;`) AND, throughout vix/'s own real C
+	 * source, an utterly ordinary out-parameter name for "the one
+	 * byte this function reads/writes" (`text_byte_get(..., char
+	 * *byte)` and friends). The `Typename check`/`Typename Typename`
+	 * fix just below this function (peeking FORWARD for a declarator
+	 * name immediately after a base type) can't catch this specific
+	 * shape: a `*` sits between the base type and `byte` here, so the
+	 * token immediately following the base type is `'*'`, not `byte`
+	 * itself - `byte` only ever becomes the CURRENT token on a LATER,
+	 * separate call to this function, with no memory a `*` came right
+	 * before it unless something outside pushtok[]/pushval[] (which
+	 * only ever looks forward) remembers that. `lasttok` (just above)
+	 * is that memory. A base type can never be followed directly by
+	 * `*` and then ANOTHER base type in real, legal C (`char *char`
+	 * is not a thing) - so seeing `Tchar` spelled "byte" right after
+	 * `*` is unambiguous, the same reasoning as the sticky, permanent
+	 * `k->v.sym->lexval = Tid` rewrite the `check` fix below already
+	 * uses (every LATER plain reference to the same spelling, e.g.
+	 * `byte == '\n'`, is an ordinary symbol-table lookup after that -
+	 * this only ever needs to fire once per spelling).
 	 */
-	if(t3 == Ttypename && v3.ltype.s == v2.sym) {
-		pushtok[0] = Tid;
-		v3.sym = v2.sym;
-		pushval[0] = v3;
-		npush = 1;
-		yylval = v2;
-		return t2;
+	if(k->t == Tchar && k->v.sym != nil && lasttok == '*' &&
+	   strcmp(k->v.sym->name, "byte") == 0) {
+		k->t = Tid;
+		k->v.sym->lexval = Tid;
 	}
-
+	k->t = declname(k->t, &k->v);
 	/*
-	 * `int futimens(int, const struct timespec [2]);` - musl's own
-	 * real <sys/stat.h> - an UNNAMED array function parameter (the
-	 * same real gap `Tarraylb`/`Tarrayelb`'s own notes above cover in
-	 * full) whose base type is a bare STRUCT TAG REFERENCE, not a
-	 * scalar keyword or a typedef name. Confirmed with gdb (a real
-	 * token-by-token trace, not by inspection) to be a genuinely
-	 * SEPARATE call site: this whole function - not the `t == Ttypename
-	 * || t == Tlint || ...` block further up in yylex_() - is what
-	 * decides `struct Tag`'s own fate when Tag is ALREADY a known type
-	 * (`t2 == Ttypename` at the top of this same function): a bare
-	 * reference collapses `Taggregate`+`Ttypename` down to just
-	 * `Ttypename`, returned right here, with `t3` (whatever comes
-	 * right after the tag - `*`, a name, or - this exact gap - `[`)
-	 * queued for the NEXT call. That NEXT call retrieves `t3` through
-	 * `yylex_()`'s own `npush > 0` fast path at the very top of the
-	 * function, which returns immediately WITHOUT ever reaching the
-	 * `t == Ttypename || ...` block below - so a `[` sitting in `t3`
-	 * here needed its OWN copy of the exact same disambiguation, not a
-	 * shared one: by the time execution ever reaches that later block,
-	 * this specific `[` has already left the building.
+	 * C: `goto Name` — Name may spell a typedef; labels are their own
+	 * namespace, so the token after Tgoto is always an ordinary Tid.
 	 */
-	if(t3 == '['){
-		t4 = nextraw(&v4);
-		if(t4 == Tconst || (cmode && t4 == Tid)){
-			pushtok[0] = Tarraylb;
-			pushval[0] = v3;
-		}else if(t4 == ']'){
-			pushtok[0] = Tarrayelb;
-			pushval[0] = v3;
-		}else{
-			pushtok[0] = t3;
-			pushval[0] = v3;
-		}
-		pushtok[1] = t4;
-		pushval[1] = v4;
-		npush = 2;
-		yylval = v2;
-		return t2;
+	if(cmode && lasttok == Tgoto && k->t == Ttypename && k->v.ltype.s != nil) {
+		asname(k);
+		return answer(k);
 	}
-
-	pushtok[0] = t3;
-	pushval[0] = v3;
-	npush = 1;
-	yylval = v2;
-	return t2;
+	if(k->t == Tstring) {
+		/*
+		 * Real C's adjacent-string-literal concatenation
+		 * (translation phase 6 - `"" "not enough memory"`,
+		 * lstring.c's own MEMERRMSG, most often seen exactly
+		 * like this: an empty literal a macro prepends
+		 * unconditionally, concatenated onto the real text next
+		 * to it) - Alef's own grammar has no rule at all for two
+		 * Tstring tokens in a row, a real syntax error otherwise.
+		 * Merged right here, in the *lexer*, into one Tstring
+		 * carrying the combined text - the parser never needs to
+		 * know this happened, same as C's own translation-phase
+		 * split (concatenation happens before parsing proper,
+		 * not as a grammar rule). mergestrings() (below) is shared
+		 * with the '?' disambiguation's own one-token lookahead,
+		 * just below - see its own note on why it needs this too.
+		 */
+		k[1].t = mergestrings(&k->v, &k[1].v);
+		pushback(k + 1, 1);
+	}
+	if(k->t == '?')
+		return question(k);
+	if(k->t == Taggregate || k->t == Tunion || k->t == Tset)
+		return structword(k);
+	if(istypeword(k->t))
+		return typeword(k);
+	return answer(k);
 }
 
 /*

@@ -1,0 +1,5 @@
+; expect: 4: error: .ROLE 'x': 'base=hl' says nothing of a 'imm'
+.ARCH t
+.INCLUDE ../base.tab
+.ROLE x imm bits=8 base=hl
+.INSTR nop = 00

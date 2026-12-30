@@ -123,6 +123,11 @@ poperand(Adres *a, char *buf, size_t bufsz, int width, int isxmm)
 		 * store executed (comma_and.l's own `(*p = n, 1)` is the
 		 * exact trigger that surfaced this).
 		 */
+		if(a->scale){
+			snprint(buf, bufsz, "[%s+%s*%d%s%ld]", gp64name[(int)a->reg],
+				gp64name[(int)a->index], a->scale, a->ival < 0 ? "" : "+", a->ival);
+			return buf;
+		}
 		snprint(buf, bufsz, "[%s%s%ld]", gp64name[(int)a->reg], a->ival < 0 ? "" : "+", a->ival);
 		return buf;
 	case Dabs:
@@ -188,6 +193,34 @@ pjump(FILE *f, char *mnem, Inst *in)
 		plt ? "@PLT" : "");
 }
 
+/* x87 memory operands are plain addresses, so the mnemonic says their
+ * size, spelled as in isa/tables/x86_64.tab */
+static void
+px87(FILE *f, char *mnem, Adres *m)
+{
+	char b[128];
+
+	fprintf(f, "\t%s %s\n", mnem, poperand(m, b, sizeof b, 8, 0));
+}
+
+static char*
+x87name(long code)
+{
+	switch(code){
+	case 0xd9e0: return "fchs";
+	case 0xdec1: return "faddp";
+	case 0xdec9: return "fmulp";
+	/* with operands: alone they would be AT&T's, which swaps them with
+	 * fsubrp and fdivrp */
+	case 0xdee9: return "fsubp st1,st0";
+	case 0xdef9: return "fdivp st1,st0";
+	case 0xdfe9: return "fucomip st0,st1";
+	case 0xddd8: return "fstp st0";
+	}
+	fatal("native backend (six_print): unexpected x87 instruction (%lx)", code);
+	return nil;
+}
+
 static void
 pinst(FILE *f, Inst *in)
 {
@@ -204,6 +237,10 @@ pinst(FILE *f, Inst *in)
 			fprintf(f, "\tlea %s,[%s]\n", gp64name[(int)in->dst.reg], in->src.sym);
 			break;
 		}
+		/* no instruction: asm6.c leaves it out too (instlen()) */
+		if(in->dst.type == Dreg && in->src.type == Dreg &&
+		   in->dst.reg == in->src.reg && in->width != 4)
+			break;
 		p2(f, "mov", in, 0);
 		break;
 	case ALEA:
@@ -248,9 +285,10 @@ pinst(FILE *f, Inst *in)
 		break;
 	case AIDIV: p1(f, "idiv", in); break;
 	case ADIV: p1(f, "div", in); break;
-	case ASHL: p1(f, "shl", in); break;
-	case ASHR: p1(f, "shr", in); break;
-	case ASAR: p1(f, "sar", in); break;
+	/* by CL, which the one-operand form leaves unsaid, or by a constant */
+	case ASHL: in->src.type == Dconst ? p2(f, "shl", in, 0) : p1(f, "shl", in); break;
+	case ASHR: in->src.type == Dconst ? p2(f, "shr", in, 0) : p1(f, "shr", in); break;
+	case ASAR: in->src.type == Dconst ? p2(f, "sar", in, 0) : p1(f, "sar", in); break;
 	case ASUBI: p2(f, "sub", in, 0); break;
 	case APUSH:
 		/* Always a full 64-bit register on x86-64 - there is no
@@ -358,6 +396,19 @@ pinst(FILE *f, Inst *in)
 			poperand(&in->dst, b1, sizeof b1, in->width, 0),
 			poperand(&in->src, b2, sizeof b2, 8, 1));
 		break;
+	case AFLD:
+		px87(f, in->width == 4 ? "flds" : in->width == 8 ? "fldl" : "fldt", &in->src);
+		break;
+	case AFSTP:
+		px87(f, in->width == 4 ? "fstps" : in->width == 8 ? "fstpl" : "fstpt", &in->dst);
+		break;
+	case AFILD:
+		px87(f, in->width == 4 ? "fildl" : "fildll", &in->src);
+		break;
+	case AFISTTP:
+		px87(f, in->width == 4 ? "fisttpl" : "fisttpll", &in->dst);
+		break;
+	case AFOP: p0(f, x87name(in->src.ival)); break;
 	case ACVTSS2SD: p2(f, "cvtss2sd", in, 1); break;
 	case ACVTSD2SS: p2(f, "cvtsd2ss", in, 1); break;
 	case ACVTTSD2SI:

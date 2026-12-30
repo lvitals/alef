@@ -1,0 +1,5 @@
+; expect: 4: error: keyword 'r8' is an operand role
+.ARCH t
+.INCLUDE ../base.tab
+.KEYWORD r8
+.INSTR nop = 00

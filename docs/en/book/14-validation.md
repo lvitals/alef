@@ -27,7 +27,7 @@ Good compiler tests use oracles that observe **behaviour**:
 | **Reference values** | Does the math library return the known correct results? | `make test-libm` |
 | **Another route of the same compiler** | Do two code-generation routes produce equivalent programs? | `make test-pipeline-parity` (Section 14.4) |
 | **The compiler itself** | Does a compiler built by this compiler still pass everything? | self-hosting, `make test-selfhost` |
-| **Must be rejected** | Is an invalid program refused with a diagnostic? | `tests/c99-diag/`, `tests/native-diag/` |
+| **Must be rejected** | Is an invalid program refused with a diagnostic? | `tests/c99-diag/`, `tests/native-diag/`, `tests/cback-diag/` |
 
 Golden *text* comparisons are used only where text is the contract — for
 example the IR dumps of `tests/ir/`, whose purpose is to make a change in
@@ -45,6 +45,7 @@ programs:
 | **Architecture rules** | the dependency rules between compiler layers (Chapter 4A) | `tools/check_compiler_architecture` | `test-architecture` |
 | **IR** | lowering and the verifier, with golden dumps | `tests/ir/`, `tests/unit/test_ir.c` | `test-ir` |
 | **Table coverage** | every opcode the amd64 encoder uses is described in `x86_64.tab` | `tools/check_six_coverage` | `check-six-coverage` |
+| **Encoder comparison** | every form of every opcode `asm6.c` writes, printed as `-S` prints it and assembled by `alef-as`, gives the same bytes | `tests/unit/test_encoders.c` | built into the test program |
 | **Language samples** | one Alef program per language feature, output compared | `samples/` | `test-samples`, `test-native-samples` |
 | **Syntax** | every production of the grammar | `tests/syntax/` | `test-syntax` |
 | **Native programs** | Alef and C programs compiled natively, run, status checked | `tests/native/` | `test-native`, `test-riscv64-native`, `test-z80-native` |

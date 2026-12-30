@@ -59,8 +59,7 @@ Destaques:
 * **Uma representação intermediária** (a Alef IR) compartilhada por todos os
   back-ends nativos, com verificador.
 * **Descrições de máquina como dados** — as codificações de instruções ficam
-  em `isa/tables/*.tab`, compiladas no build; o assembler não contém código
-  específico de arquitetura.
+  em `isa/tables/*.tab`, compiladas no build; elas dirigem o assembler.
 * **Assembler, formato de objeto, linker e escritor de ELF próprios**;
   biblioteca C própria para alvos cruzados (`alef/libc`, com a musl como referência de projeto).
 * **`-fsanitize=undefined`**, compatível com os relatórios do clang.

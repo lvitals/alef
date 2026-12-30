@@ -5,3 +5,8 @@ mlt bc
 tst b
 lea bc,ix+5
 divu hl,b
+bit -1,a
+set 8,b
+ld hl,-65536
+ld hl,65536
+ld a,-129

@@ -27,7 +27,7 @@ Bons testes de compilador usam oráculos que observam **comportamento**:
 | **Valores de referência** | A biblioteca matemática devolve os resultados corretos conhecidos? | `make test-libm` |
 | **Outra rota do mesmo compilador** | Duas rotas de geração de código produzem programas equivalentes? | `make test-pipeline-parity` (Seção 14.4) |
 | **O próprio compilador** | Um compilador construído por este compilador ainda passa em tudo? | auto-hospedagem, `make test-selfhost` |
-| **Deve ser recusado** | Um programa inválido é recusado com diagnóstico? | `tests/c99-diag/`, `tests/native-diag/` |
+| **Deve ser recusado** | Um programa inválido é recusado com diagnóstico? | `tests/c99-diag/`, `tests/native-diag/`, `tests/cback-diag/` |
 
 Comparações de *texto* dourado só são usadas onde o texto é o contrato — por
 exemplo, os dumps de IR de `tests/ir/`, cujo propósito é tornar visível ao
@@ -45,6 +45,7 @@ programas inteiros:
 | **Regras de arquitetura** | as regras de dependência entre camadas do compilador (Capítulo 4A) | `tools/check_compiler_architecture` | `test-architecture` |
 | **IR** | a redução e o verificador, com dumps dourados | `tests/ir/`, `tests/unit/test_ir.c` | `test-ir` |
 | **Cobertura da tabela** | todo opcode que o codificador amd64 usa está descrito em `x86_64.tab` | `tools/check_six_coverage` | `check-six-coverage` |
+| **Comparação dos codificadores** | toda forma de todo opcode que `asm6.c` escreve, impressa como o `-S` imprime e montada pelo `alef-as`, dá os mesmos bytes | `tests/unit/test_encoders.c` | embutido no programa de teste |
 | **Exemplos da linguagem** | um programa Alef por recurso da linguagem, saída comparada | `samples/` | `test-samples`, `test-native-samples` |
 | **Sintaxe** | toda produção da gramática | `tests/syntax/` | `test-syntax` |
 | **Programas nativos** | programas Alef e C compilados nativamente, executados, status conferido | `tests/native/` | `test-native`, `test-riscv64-native`, `test-z80-native` |

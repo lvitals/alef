@@ -1,0 +1,5 @@
+; expect: 4: error: role 'hl' is a register
+.ARCH t
+.INCLUDE ../base.tab
+.ROLE hl reg
+.INSTR nop = 00

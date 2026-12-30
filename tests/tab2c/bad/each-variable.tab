@@ -1,0 +1,6 @@
+; expect: 5: error: '{m}' is no variable of the .EACH
+.ARCH t
+.INCLUDE ../base.tab
+.EACH cc,n  nz,000  c,011
+.INSTR ret {cc} = 11{m}000
+.END

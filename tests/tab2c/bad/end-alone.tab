@@ -1,0 +1,4 @@
+; expect: 4: error: .END without .EACH
+.ARCH t
+.INCLUDE ../base.tab
+.END

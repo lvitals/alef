@@ -26,6 +26,7 @@ TESTRUN_BINS := \
 	$(TOOLSBUILD)/run_elf_input_tests \
 	$(TOOLSBUILD)/run_bare_tests \
 	$(TOOLSBUILD)/run_cpu_tests \
+	$(TOOLSBUILD)/run_tab2c_tests \
 	$(TOOLSBUILD)/run_z80_native_tests \
 	$(TOOLSBUILD)/run_riscv64_native_tests \
 	$(TOOLSBUILD)/run_alef_libc_test \
@@ -73,7 +74,7 @@ endef
 TESTRUN_SIMPLE := \
 	run_native_tests run_native_diag_tests run_target_print_tests run_target_matrix \
 	run_sysroot_tests run_install_filter_tests run_size_gates run_data_model_tests run_ir_tests \
-	run_object_tests run_link_tests run_elf_input_tests run_bare_tests run_cpu_tests run_z80_native_tests \
+	run_object_tests run_link_tests run_elf_input_tests run_bare_tests run_cpu_tests run_tab2c_tests run_z80_native_tests \
 	run_riscv64_native_tests run_c99_tests run_libm_test run_libposix_test \
 	run_libc_asm_tests run_asm_tests run_switch_lowering_test run_native_samples \
 	run_pipeline_parity run_samples_tests run_stress_tests run_unit_tests run_fuzz run_soak measure_process_overhead run_alef_libc_test \

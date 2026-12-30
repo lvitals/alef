@@ -36,7 +36,7 @@ Um objeto contém:
 
 ## 10.3 O linker `alef-ld`
 
-O linker é um binário separado (`alef-ld/link.c`, ~1700 linhas) porque tem seu próprio `main`, que colidiria com o do compilador se fosse linkado junto.
+O linker é um binário separado (`alef-ld/link.c`) porque tem seu próprio `main`, que colidiria com o do compilador se fosse linkado junto.
 
 **Entradas.** Objetos passados diretamente e arquivos `ar(1)` — o `ar` e o `ranlib` do sistema são aceitáveis, pois empacotar objetos compilados não é geração de código. Membros de arquivo com nome longo são lidos pela tabela de nomes estendidos (`/123` referindo a tabela `//`). Os membros ficam pendentes e são selecionados por símbolo: uma relocation não resolvida puxa o membro que fornece sua definição global. A busca repete até um ponto fixo, portanto dependências entre membros do mesmo arquivo também são extraídas; membros não referenciados não entram na imagem.
 

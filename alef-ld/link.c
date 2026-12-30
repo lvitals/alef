@@ -801,6 +801,34 @@ patchpcrel(unsigned char *slot, int type, long target, long p, int gotslot,
 	put32(slot, (uint32_t)v);
 }
 
+/* v, the value of a RISC-V relocation, fits the instruction's field: a
+ * branch reaches 4 KiB, a jal 1 MiB, lui/auipc and the instruction after
+ * it a signed 32-bit value (less the 0x800 the low half's sign takes) */
+static void
+checkriscv(Objfile *f, Obj6Reloc *r, long v)
+{
+	long lo, hi;
+
+	switch(r->type){
+	case RelRiscvBranch:
+		lo = -4096;
+		hi = 4094;
+		break;
+	case RelRiscvJal:
+		lo = -1048576;
+		hi = 1048574;
+		break;
+	default:
+		lo = -2147483648L - 0x800;
+		hi = 2147483647L - 0x800;
+		break;
+	}
+	if(v < lo || v > hi)
+		fatal("'%s': reference to '%s' out of reach (%ld)", objdesc(f), r->name, v);
+	if((r->type == RelRiscvBranch || r->type == RelRiscvJal) && (v & 1))
+		fatal("'%s': jump to '%s' at an odd distance (%ld)", objdesc(f), r->name, v);
+}
+
 static void
 usage(void)
 {
@@ -3213,18 +3241,22 @@ linkbin(char *outpath, char *mappath, MemLayout *layout)
 					f, f->relocs[j].name);
 				break;
 			case RelRiscvHi20:
+				checkriscv(f, &f->relocs[j], addr);
 				riscv_patch_hi20(slot, (uint64_t)addr);
 				break;
 			case RelRiscvLo12I:
 				riscv_patch_lo12i(slot, (uint64_t)addr);
 				break;
 			case RelRiscvJal:
+				checkriscv(f, &f->relocs[j], addr - flataddr);
 				riscv_patch_jal(slot, (int32_t)(addr - flataddr));
 				break;
 			case RelRiscvBranch:
+				checkriscv(f, &f->relocs[j], addr - flataddr);
 				riscv_patch_branch(slot, (int32_t)(addr - flataddr));
 				break;
 			case RelRiscvPcrelHi20:
+				checkriscv(f, &f->relocs[j], addr - flataddr);
 				riscv_patch_hi20(slot, (uint64_t)(addr - flataddr));
 				break;
 			case RelRiscvPcrelLo12I:
@@ -3351,229 +3383,247 @@ linkbin(char *outpath, char *mappath, MemLayout *layout)
 	free(data);
 }
 
-int
-main(int argc, char *argv[])
-{
-	char *outpath;
-	int i, rawformat;
+/* The image being linked: what the command line asked for, then its parts. */
+typedef struct Image Image;
+struct Image {
+	char *outpath, *mappath, *scriptpath, *entryname;
+	int rawformat;		/* --format=bin */
 	long orgaddr, limitaddr;
-	char *scriptpath;
+	int machine;
+	int dynamic, stripsyms;
+	int autorunpath;	/* runpath is -extralib's, not the user's */
+
+	unsigned char *code, *data, *rodata;
+	long codelen, datalen, bsslen, rodatalen;
+	long hdrsz;		/* the headers, before the code */
+	long initstart, initend, finistart, finiend;	/* in data */
+	long dynoff;		/* .dynamic, in data */
+	long plt0off, startstuboff;	/* in code */
+	long krelative;		/* R_X86_64_RELATIVE entries filled */
+};
+
+/* Dynamic linking and position independence: 1 when argv[*ip] is one. */
+static int
+elfoption(Image *im, int argc, char **argv, int *ip)
+{
+	char *arg = argv[*ip];
+
+	if(strcmp(arg, "-d") == 0){
+#ifdef ALEF_FEATURE_ELF
+		im->dynamic = 1;
+#else
+		(void)im;
+		fatal("-d requires ELF support (not in this alef-ld build)");
+#endif
+	}else if(strcmp(arg, "-shared") == 0){
+#ifdef ALEF_FEATURE_ELF
+		shared = 1;
+#else
+		fatal("-shared requires ELF support (not in this alef-ld build)");
+#endif
+	}else if(strcmp(arg, "-E") == 0 || strcmp(arg, "--export-dynamic") == 0){
+		exportdynamic = 1;
+	}else if(strcmp(arg, "-needed-runpath") == 0){
+		if(++*ip >= argc)
+			usage();
+		neededrunpath = argv[*ip];
+	}else if(strcmp(arg, "-version-script") == 0){
+		if(++*ip >= argc)
+			usage();
+		versionscript = argv[*ip];
+	}else if(strcmp(arg, "-soname") == 0){
+		if(++*ip >= argc)
+			usage();
+		outsoname = argv[*ip];
+	}else if(strcmp(arg, "-pie") == 0){
+#ifdef ALEF_FEATURE_ELF
+		pie = 1;
+#else
+		fatal("-pie requires ELF support (not in this alef-ld build)");
+#endif
+	}else if(strcmp(arg, "-extralib") == 0){
+		char *slash;
+
+#ifdef ALEF_FEATURE_ELF
+		if(++*ip >= argc)
+			usage();
+		if(nextralibs >= Maxextralibs)
+			fatal("too many -extralib arguments (max %d)", Maxextralibs);
+		extralibpath[nextralibs] = argv[*ip];
+		slash = strrchr(extralibpath[nextralibs], '/');
+		extralibsoname[nextralibs] = slash ? slash+1 : extralibpath[nextralibs];
+		nextralibs++;
+		/* Co-install: .so next to the executable (e.g. libalefrt.so
+		 * in BINDIR). Explicit `-runpath` wins if already set. */
+		if(runpath == NULL){
+			runpath = "$ORIGIN";
+			im->autorunpath = 1;
+		}
+#else
+		(void)slash;
+		fatal("-extralib requires ELF support (not in this alef-ld build)");
+#endif
+	}else if(strcmp(arg, "-runpath") == 0){
+#ifdef ALEF_FEATURE_ELF
+		if(++*ip >= argc)
+			usage();
+		runpath = argv[*ip];
+#else
+		fatal("-runpath requires ELF support (not in this alef-ld build)");
+#endif
+	}else
+		return 0;
+	return 1;
+}
+
+/* The image's format, layout and machine: 1 when argv[*ip] is one. */
+static int
+imageoption(Image *im, int argc, char **argv, int *ip)
+{
+	char *arg = argv[*ip];
+
+	if(strncmp(arg, "-march=", 7) == 0){
+		char *name = arg + 7;
+		const IsaTarget *target = target_load(name);
+
+		if(target == NULL)
+			fatal("unknown -march '%s'", name);
+		im->machine = target->info->elfmachine;
+		marchname = name;
+	}else if(strcmp(arg, "--format=bin") == 0){
+		im->rawformat = 1;
+	}else if(strncmp(arg, "--debug=", 8) == 0){
+		debugpath = arg + 8;
+		if(debugpath[0] == 0)
+			fatal("empty --debug= path");
+	}else if(strncmp(arg, "--defsym", 8) == 0 &&
+	         (arg[8] == '=' || arg[8] == 0)){
+		if(arg[8] == 0 && ++*ip >= argc)
+			usage();
+		if(ndefsyms >= Maxdefsyms)
+			fatal("more than %d --defsym", Maxdefsyms);
+		defsyms[ndefsyms++] = argv[*ip][0] == '-' ? argv[*ip] + 9 : argv[*ip];
+	}else if(strncmp(arg, "--org=", 6) == 0){
+		char *end;
+
+		im->orgaddr = strtol(arg + 6, &end, 0);
+		if(*end != 0)
+			fatal("malformed --org value '%s' (expected a real integer, e.g. 0x100)", arg + 6);
+	}else if(strncmp(arg, "--limit=", 8) == 0){
+		char *end;
+
+		im->limitaddr = strtol(arg + 8, &end, 0);
+		if(*end != 0 || im->limitaddr <= 0)
+			fatal("malformed --limit value '%s' (expected an address, e.g. 0xF000)", arg + 8);
+	}else if(strncmp(arg, "--script=", 9) == 0){
+		im->scriptpath = arg + 9;
+		if(im->scriptpath[0] == 0)
+			fatal("empty --script= path");
+	}else if(strcmp(arg, "-T") == 0){
+		if(++*ip >= argc)
+			usage();
+		im->scriptpath = argv[*ip];
+	}else
+		return 0;
+	return 1;
+}
+
+static void
+option(Image *im, int argc, char **argv, int *ip)
+{
+	char *arg = argv[*ip];
+
+	if(elfoption(im, argc, argv, ip) || imageoption(im, argc, argv, ip))
+		return;
+	if(strcmp(arg, "-o") == 0){
+		if(++*ip >= argc)
+			usage();
+		im->outpath = argv[*ip];
+	}else if(strcmp(arg, "-m") == 0){
+		if(++*ip >= argc)
+			usage();
+		im->mappath = argv[*ip];
+	}else if(strcmp(arg, "-e") == 0){
+		/* static images only: start at this symbol instead of main
+		 * (a Unix crt's _start, which then calls main itself) */
+		if(++*ip >= argc)
+			usage();
+		im->entryname = argv[*ip];
+	}else if(strcmp(arg, "-s") == 0){
+		/* Strip static symbols: buildelfsyms() (below) is simply
+		 * never called, same "withhold the data instead of
+		 * generating it and discarding it later" protocol -g0
+		 * already established for DWARF (globl.h's own
+		 * `debuginfo` note) - elf64.c's own buildtrailer() already
+		 * treats `nsyms == 0` as "no .symtab/.strtab section at
+		 * all", not just an empty one. `.dynsym`/`.dynstr`
+		 * (builddynblob(), untouched by this flag) are a
+		 * completely separate table the dynamic linker itself
+		 * needs at load time - real `strip`'s own well-known rule,
+		 * kept here too. */
+		im->stripsyms = 1;
+	}else if(arg[0] == '-' && arg[1] != 0){
+		/*
+		 * Every other flag lua/makefile's own real `cc`-shaped
+		 * link line already passes (`-Wl,-E`, real linker-driver-
+		 * only flags with no meaning for THIS linker at all: this
+		 * linker never exports symbols of its own for anything
+		 * else to dynamically bind against - elf64.h's own
+		 * header) and any real library name (`-lm`, `-ldl` -
+		 * likewise: `-d` (above) is the one real opt-in that
+		 * matters, "resolve whatever's left against the real
+		 * system libc.so.6 at load time" - which library
+		 * specifically was never this linker's own decision to
+		 * make either way) - accepted and silently ignored, same
+		 * "don't error on a flag that doesn't apply, don't guess
+		 * at implementing it speculatively either" choice this
+		 * project already makes elsewhere (indsp's own Tcqual
+		 * note, sclass's own port note).
+		 */
+	}else{
+		addinput(arg);
+	}
+}
+
+/* --format=bin: the image is the memory it fills. */
+static void
+rawimage(Image *im)
+{
+#ifdef ALEF_FEATURE_RAWBIN
 	MemLayout memlayout;
 	char scripterrmsg[256];
-#ifdef ALEF_FEATURE_ELF
-	char *mappath;
-	int machine;
-	unsigned char *code, *data, *rodata, *blob;
-	long codelen, datalen, bsslen, rodatalen, hdrsz, bloblen, dynoff;
-	long initstart, initend, finistart, finiend;
-	long nfunc;
-	int j, dynamic, stripsyms, autorunpath = 0;
-	Globalsym *mainsym;
-	char *entryname = NULL;
-	long entryoff, startstuboff;
-	long base, addr, pcrel, krelative, pltsize, plt0off;
-	unsigned char *slot;
-#else
-	int machine;
-	char *mappath;
-	char *entryname = NULL;
-	int dynamic, stripsyms;
-#endif
 
-	argv0 = argv[0];
-	libcpath = getenv("ALEF6LLIBC");
-	if(libcpath != NULL && libcpath[0] == 0)
-		libcpath = NULL;
-	outpath = NULL;
-	mappath = NULL;
-	dynamic = 0;
-	rawformat = 0;
-	limitaddr = 0;
-	stripsyms = 0;
-	scriptpath = NULL;
-	/* CP/M's own real convention for a .com file - linkbin()'s own
-	 * header comment has the full story; overridable via --org= for
-	 * any other bare-metal target this flag serves later. */
-	orgaddr = 0x100;
-	/*
-	 * Default matches every existing invocation that never passes
-	 * -march (every test/Makefile rule that links amd64 code) -
-	 * identical behavior to before this flag existed at all
-	 * (the table-driven toolchain's implementation: alef-ld used to
-	 * hardcode EM_X86_64 unconditionally, the same value this default
-	 * now produces).
-	 */
+	if(im->scriptpath){
+		if(memscript_load(im->scriptpath, &memlayout, scripterrmsg, sizeof scripterrmsg) != 0)
+			fatal("--script=%s: %s", im->scriptpath, scripterrmsg);
+	}else
+		memscript_flat(&memlayout, im->orgaddr);
+	if(im->limitaddr)
+		memlayout.text_limit = im->limitaddr;
 #ifdef ALEF_FEATURE_ELF
-	machine = Elf64MachineX86_64;
-#else
-	machine = 0;
+	binalign = im->machine == Elf64MachineX86_64 || im->machine == Elf64MachineRiscv ? 8 : 1;
 #endif
-
-	for(i = 1; i < argc; i++){
-		if(strcmp(argv[i], "-o") == 0){
-			if(++i >= argc)
-				usage();
-			outpath = argv[i];
-		}else if(strcmp(argv[i], "-m") == 0){
-			if(++i >= argc)
-				usage();
-			mappath = argv[i];
-		}else if(strcmp(argv[i], "-e") == 0){
-			/* static images only: start at this symbol instead of main
-			 * (a Unix crt's _start, which then calls main itself) */
-			if(++i >= argc)
-				usage();
-			entryname = argv[i];
-		}else if(strcmp(argv[i], "-d") == 0){
-#ifdef ALEF_FEATURE_ELF
-			dynamic = 1;
+	linkbin(im->outpath, im->mappath, &memlayout);
 #else
-			fatal("-d requires ELF support (not in this alef-ld build)");
+	(void)im;
+	fatal("--format=bin requires RAWBIN support (not in this alef-ld build)");
 #endif
-		}else if(strcmp(argv[i], "-shared") == 0){
-#ifdef ALEF_FEATURE_ELF
-			shared = 1;
-#else
-			fatal("-shared requires ELF support (not in this alef-ld build)");
-#endif
-		}else if(strcmp(argv[i], "-E") == 0 || strcmp(argv[i], "--export-dynamic") == 0){
-			exportdynamic = 1;
-		}else if(strcmp(argv[i], "-needed-runpath") == 0){
-			if(++i >= argc)
-				usage();
-			neededrunpath = argv[i];
-		}else if(strcmp(argv[i], "-version-script") == 0){
-			if(++i >= argc)
-				usage();
-			versionscript = argv[i];
-		}else if(strcmp(argv[i], "-soname") == 0){
-			if(++i >= argc)
-				usage();
-			outsoname = argv[i];
-		}else if(strcmp(argv[i], "-pie") == 0){
-#ifdef ALEF_FEATURE_ELF
-			pie = 1;
-#else
-			fatal("-pie requires ELF support (not in this alef-ld build)");
-#endif
-		}else if(strcmp(argv[i], "-s") == 0){
-			/* Strip static symbols: buildelfsyms() (below) is simply
-			 * never called, same "withhold the data instead of
-			 * generating it and discarding it later" protocol -g0
-			 * already established for DWARF (globl.h's own
-			 * `debuginfo` note) - elf64.c's own buildtrailer() already
-			 * treats `nsyms == 0` as "no .symtab/.strtab section at
-			 * all", not just an empty one. `.dynsym`/`.dynstr`
-			 * (builddynblob(), untouched by this flag) are a
-			 * completely separate table the dynamic linker itself
-			 * needs at load time - real `strip`'s own well-known rule,
-			 * kept here too. */
-			stripsyms = 1;
-		}else if(strcmp(argv[i], "-extralib") == 0){
-			char *slash;
+}
 
 #ifdef ALEF_FEATURE_ELF
-			if(++i >= argc)
-				usage();
-			if(nextralibs >= Maxextralibs)
-				fatal("too many -extralib arguments (max %d)", Maxextralibs);
-			extralibpath[nextralibs] = argv[i];
-			slash = strrchr(extralibpath[nextralibs], '/');
-			extralibsoname[nextralibs] = slash ? slash+1 : extralibpath[nextralibs];
-			nextralibs++;
-			/* Co-install: .so next to the executable (e.g. libalefrt.so
-			 * in BINDIR). Explicit `-runpath` wins if already set. */
-			if(runpath == NULL){
-				runpath = "$ORIGIN";
-				autorunpath = 1;
-			}
-#else
-			(void)slash;
-			fatal("-extralib requires ELF support (not in this alef-ld build)");
-#endif
-		}else if(strcmp(argv[i], "-runpath") == 0){
-#ifdef ALEF_FEATURE_ELF
-			if(++i >= argc)
-				usage();
-			runpath = argv[i];
-#else
-			fatal("-runpath requires ELF support (not in this alef-ld build)");
-#endif
-		}else if(strncmp(argv[i], "-march=", 7) == 0){
-			char *name = argv[i] + 7;
-			const IsaTarget *target = target_load(name);
 
-			if(target == NULL)
-				fatal("unknown -march '%s'", name);
-			machine = target->info->elfmachine;
-			marchname = name;
-		}else if(strcmp(argv[i], "--format=bin") == 0){
-			rawformat = 1;
-		}else if(strncmp(argv[i], "--debug=", 8) == 0){
-			debugpath = argv[i] + 8;
-			if(debugpath[0] == 0)
-				fatal("empty --debug= path");
-		}else if(strncmp(argv[i], "--defsym", 8) == 0 &&
-		         (argv[i][8] == '=' || argv[i][8] == 0)){
-			if(argv[i][8] == 0 && ++i >= argc)
-				usage();
-			if(ndefsyms >= Maxdefsyms)
-				fatal("more than %d --defsym", Maxdefsyms);
-			defsyms[ndefsyms++] = argv[i][0] == '-' ? argv[i] + 9 : argv[i];
-		}else if(strncmp(argv[i], "--org=", 6) == 0){
-			char *end;
-
-			orgaddr = strtol(argv[i] + 6, &end, 0);
-			if(*end != 0)
-				fatal("malformed --org value '%s' (expected a real integer, e.g. 0x100)", argv[i] + 6);
-		}else if(strncmp(argv[i], "--limit=", 8) == 0){
-			char *end;
-
-			limitaddr = strtol(argv[i] + 8, &end, 0);
-			if(*end != 0 || limitaddr <= 0)
-				fatal("malformed --limit value '%s' (expected an address, e.g. 0xF000)", argv[i] + 8);
-		}else if(strncmp(argv[i], "--script=", 9) == 0){
-			scriptpath = argv[i] + 9;
-			if(scriptpath[0] == 0)
-				fatal("empty --script= path");
-		}else if(strcmp(argv[i], "-T") == 0){
-			if(++i >= argc)
-				usage();
-			scriptpath = argv[i];
-		}else if(argv[i][0] == '-' && argv[i][1] != 0){
-			/*
-			 * Every other flag lua/makefile's own real `cc`-shaped
-			 * link line already passes (`-Wl,-E`, real linker-driver-
-			 * only flags with no meaning for THIS linker at all: this
-			 * linker never exports symbols of its own for anything
-			 * else to dynamically bind against - elf64.h's own
-			 * header) and any real library name (`-lm`, `-ldl` -
-			 * likewise: `-d` (above) is the one real opt-in that
-			 * matters, "resolve whatever's left against the real
-			 * system libc.so.6 at load time" - which library
-			 * specifically was never this linker's own decision to
-			 * make either way) - accepted and silently ignored, same
-			 * "don't error on a flag that doesn't apply, don't guess
-			 * at implementing it speculatively either" choice this
-			 * project already makes elsewhere (indsp's own Tcqual
-			 * note, sclass's own port note).
-			 */
-			continue;
-		}else{
-			addinput(argv[i]);
-		}
-	}
-	if(outpath == NULL || nobjfiles == 0)
-		usage();
-#ifdef ALEF_FEATURE_ELF
+/* What -shared and -pie mean for the rest. */
+static void
+setmodes(Image *im)
+{
 	if(shared){
 		/* the -pie relocation rules, with exports and no start code */
-		dynamic = 1;
+		im->dynamic = 1;
 		pie = 1;
-		if(autorunpath)
+		if(im->autorunpath)
 			runpath = NULL;	/* only an explicit -runpath */
 	}
-	if(pie && rawformat)
+	if(pie && im->rawformat)
 		fatal("%s needs an ELF output", shared ? "-shared" : "-pie");
 	elf64pie = pie;
 	if(pie){
@@ -3585,50 +3635,18 @@ main(int argc, char *argv[])
 	seg_rodata_base = elf64rodatabase;
 	seg_data_base = elf64database;
 	elf64lazy = shared;
-#endif
+}
 
-	resolvearchives();
-#ifdef ALEF_FEATURE_ELF
-	for(i = 0; i < nobjfiles; i++)
-		if(objfiles[i].elfinput && (rawformat || machine != Elf64MachineX86_64))
-			fatal("'%s': x86-64 ELF object requires an x86-64 ELF output", objfiles[i].name);
-#endif
+/* Each object's place in the code, data and read-only data. */
+static void
+layoutsections(Image *im)
+{
+	int i;
 
-	if(ndefsyms && !rawformat)
-		fatal("--defsym needs --format=bin");
-	if(debugpath != NULL && !rawformat)
-		fatal("--debug needs --format=bin");
-	if(rawformat){
-#ifdef ALEF_FEATURE_RAWBIN
-		if(scriptpath){
-			if(memscript_load(scriptpath, &memlayout, scripterrmsg, sizeof scripterrmsg) != 0)
-				fatal("--script=%s: %s", scriptpath, scripterrmsg);
-		}else
-			memscript_flat(&memlayout, orgaddr);
-		if(limitaddr)
-			memlayout.text_limit = limitaddr;
-#ifdef ALEF_FEATURE_ELF
-		binalign = machine == Elf64MachineX86_64 || machine == Elf64MachineRiscv ? 8 : 1;
-#endif
-		linkbin(outpath, mappath, &memlayout);
-		return 0;
-#else
-		fatal("--format=bin requires RAWBIN support (not in this alef-ld build)");
-#endif
-	}
-
-#ifdef ALEF_FEATURE_ELF
-	if(pie){
-		checkpie();
-		if(!dynamic && nrelative > 0 && !objfilesreference("__alef_rela_start"))
-			fatal("-pie without -d: %ld absolute addresses need relocating at start-up, "
-				"but no linked start code applies __alef_rela_start..__alef_rela_end",
-				nrelative);
-	}
-	codelen = 0;
-	datalen = 0;
-	bsslen = 0;
-	rodatalen = 0;
+	im->codelen = 0;
+	im->datalen = 0;
+	im->bsslen = 0;
+	im->rodatalen = 0;
 	/*
 	 * Each object's data and read-only data start on a 16-byte boundary:
 	 * an object lays its own variables out aligned from offset 0, and an
@@ -3638,124 +3656,154 @@ main(int argc, char *argv[])
 	 * Pointer arrays (init/fini) likewise start 8-aligned.
 	 */
 	for(i = 0; i < nobjfiles; i++){
-		objfiles[i].codebase = codelen;
-		datalen = objalign(datalen, objfiles[i].align[Obj6Data] > 16 ? objfiles[i].align[Obj6Data] : 16);
-		rodatalen = objalign(rodatalen, objfiles[i].align[Obj6Rodata] > 16 ? objfiles[i].align[Obj6Rodata] : 16);
-		objfiles[i].database = datalen;
-		objfiles[i].rodatabase = rodatalen;
-		codelen += objfiles[i].codelen;
-		datalen += objfiles[i].datalen;
-		rodatalen += objfiles[i].rodatalen;
+		objfiles[i].codebase = im->codelen;
+		im->datalen = objalign(im->datalen, objfiles[i].align[Obj6Data] > 16 ? objfiles[i].align[Obj6Data] : 16);
+		im->rodatalen = objalign(im->rodatalen, objfiles[i].align[Obj6Rodata] > 16 ? objfiles[i].align[Obj6Rodata] : 16);
+		objfiles[i].database = im->datalen;
+		objfiles[i].rodatabase = im->rodatalen;
+		im->codelen += objfiles[i].codelen;
+		im->datalen += objfiles[i].datalen;
+		im->rodatalen += objfiles[i].rodatalen;
 	}
-	datalen = (datalen + 7) & ~7L;
-	initstart = datalen;
+	im->datalen = (im->datalen + 7) & ~7L;
+	im->initstart = im->datalen;
 	for(i = 0; i < nobjfiles; i++){
-		objfiles[i].initbase = datalen;
-		datalen += objfiles[i].initlen;
+		objfiles[i].initbase = im->datalen;
+		im->datalen += objfiles[i].initlen;
 	}
-	initend = datalen;
-	finistart = datalen;
+	im->initend = im->datalen;
+	im->finistart = im->datalen;
 	for(i = 0; i < nobjfiles; i++){
-		objfiles[i].finibase = datalen;
-		datalen += objfiles[i].finilen;
+		objfiles[i].finibase = im->datalen;
+		im->datalen += objfiles[i].finilen;
 	}
-	finiend = datalen;
-	/*
-	 * Thread-local storage: every file's .tdata, then every .tbss, form
-	 * one TLS initialization image (PT_TLS) at `tlsimage` in data[] -
-	 * the template each thread's block is copied from. Only .tdata is
-	 * file-backed; .tbss is PT_TLS p_memsz alone. A TLS symbol's address
-	 * is its place in the template, and RelTpoff32 turns that into the
-	 * x86-64 local-exec offset from the thread pointer: the executable's
-	 * block ends at %fs:0 (TLS variant II), and both glibc's ld.so and
-	 * musl put it at -roundup(memsz, align).
-	 */
-	{
-		long tfile, tbss;
+	im->finiend = im->datalen;
+}
 
-		tfile = tbss = 0;
-		for(i = 0; i < nobjfiles; i++){
-			if(objfiles[i].tdatalen == 0)
-				continue;
-			tfile = (tfile + Tlsfilealign - 1) & ~(Tlsfilealign - 1L);
-			objfiles[i].tdatabase = tfile;
-			tfile += objfiles[i].tdatalen;
-		}
-		tlsbssoff = (tfile + Tlsfilealign - 1) & ~(Tlsfilealign - 1L);
-		for(i = 0; i < nobjfiles; i++){
-			if(objfiles[i].tbsslen == 0)
-				continue;
-			tbss = (tbss + Tlsfilealign - 1) & ~(Tlsfilealign - 1L);
-			objfiles[i].tbssbase = tlsbssoff + tbss;
-			tbss += objfiles[i].tbsslen;
-		}
-		if(tfile > 0 || tbss > 0){
-			tlsimage = (datalen + Tlsalign - 1) & ~(Tlsalign - 1L);
-			for(i = 0; i < nobjfiles; i++){
-				objfiles[i].tdatabase += tlsimage;
-				objfiles[i].tbssbase += tlsimage;
-			}
-			datalen = tlsimage + tfile;
-			tlsmemsz = tlsbssoff + tbss;
-			elf64tlsoff = tlsimage;
-			elf64tlsfilesz = tfile;
-			elf64tlsmemsz = tlsmemsz;
-			elf64tlsalign = Tlsalign;
-		}
+/*
+ * Thread-local storage: every file's .tdata, then every .tbss, form
+ * one TLS initialization image (PT_TLS) at `tlsimage` in data[] -
+ * the template each thread's block is copied from. Only .tdata is
+ * file-backed; .tbss is PT_TLS p_memsz alone. A TLS symbol's address
+ * is its place in the template, and RelTpoff32 turns that into the
+ * x86-64 local-exec offset from the thread pointer: the executable's
+ * block ends at %fs:0 (TLS variant II), and both glibc's ld.so and
+ * musl put it at -roundup(memsz, align).
+ */
+static void
+layouttls(Image *im)
+{
+	long tfile, tbss;
+	int i;
+
+	tfile = tbss = 0;
+	for(i = 0; i < nobjfiles; i++){
+		if(objfiles[i].tdatalen == 0)
+			continue;
+		tfile = (tfile + Tlsfilealign - 1) & ~(Tlsfilealign - 1L);
+		objfiles[i].tdatabase = tfile;
+		tfile += objfiles[i].tdatalen;
 	}
-	/*
-	 * BSS is memory-only (NOBITS): accumulate size with tight 8-byte
-	 * packing, but do NOT append zeros to the file buffer. Each object's
-	 * bssbase is stored as an offset within the BSS region for now; after
-	 * the dynamic blob (if any) lands, it is relocated to
-	 * `datalen + relative` so BSS sits at the end of the RW LOAD and
-	 * p_memsz can exceed p_filesz.
-	 */
-	if(pie && !dynamic){
-		relatab = (datalen + 7) & ~7L;
-		datalen = relatab + 8 + 24*nrelative;
-		/* DT_FLAGS_1 = DF_1_PIE, DT_NULL: marks the file a PIE and
-		 * gives the C library's start-up a PT_DYNAMIC to find its
-		 * load address by (with _DYNAMIC, below) */
-		staticdyn = datalen;
-		datalen += 32;
-		elf64staticdynoff = staticdyn;
-		elf64staticdynsz = 32;
+	tlsbssoff = (tfile + Tlsfilealign - 1) & ~(Tlsfilealign - 1L);
+	for(i = 0; i < nobjfiles; i++){
+		if(objfiles[i].tbsslen == 0)
+			continue;
+		tbss = (tbss + Tlsfilealign - 1) & ~(Tlsfilealign - 1L);
+		objfiles[i].tbssbase = tlsbssoff + tbss;
+		tbss += objfiles[i].tbsslen;
 	}
-	bsslen = 0;
+	if(tfile > 0 || tbss > 0){
+		tlsimage = (im->datalen + Tlsalign - 1) & ~(Tlsalign - 1L);
+		for(i = 0; i < nobjfiles; i++){
+			objfiles[i].tdatabase += tlsimage;
+			objfiles[i].tbssbase += tlsimage;
+		}
+		im->datalen = tlsimage + tfile;
+		tlsmemsz = tlsbssoff + tbss;
+		elf64tlsoff = tlsimage;
+		elf64tlsfilesz = tfile;
+		elf64tlsmemsz = tlsmemsz;
+		elf64tlsalign = Tlsalign;
+	}
+}
+
+/* A static PIE relocates itself: room for its table and its .dynamic. */
+static void
+layoutrela(Image *im)
+{
+	if(!pie || im->dynamic)
+		return;
+	relatab = (im->datalen + 7) & ~7L;
+	im->datalen = relatab + 8 + 24*nrelative;
+	/* DT_FLAGS_1 = DF_1_PIE, DT_NULL: marks the file a PIE and
+	 * gives the C library's start-up a PT_DYNAMIC to find its
+	 * load address by (with _DYNAMIC, below) */
+	staticdyn = im->datalen;
+	im->datalen += 32;
+	elf64staticdynoff = staticdyn;
+	elf64staticdynsz = 32;
+}
+
+/*
+ * BSS is memory-only (NOBITS): accumulate size with tight 8-byte
+ * packing, but do NOT append zeros to the file buffer. Each object's
+ * bssbase is stored as an offset within the BSS region for now; after
+ * the dynamic blob (if any) lands, it is relocated to
+ * `datalen + relative` so BSS sits at the end of the RW LOAD and
+ * p_memsz can exceed p_filesz.
+ */
+static void
+layoutbss(Image *im)
+{
+	int i;
+
+	im->bsslen = 0;
 	for(i = 0; i < nobjfiles; i++){
 		if(objfiles[i].bsslen == 0){
 			objfiles[i].bssbase = 0;
 			continue;
 		}
-		bsslen = (bsslen + 7) & ~7L;
-		objfiles[i].bssbase = bsslen;	/* relative within BSS */
-		bsslen += objfiles[i].bsslen;
+		im->bsslen = (im->bsslen + 7) & ~7L;
+		objfiles[i].bssbase = im->bsslen;	/* relative within BSS */
+		im->bsslen += objfiles[i].bsslen;
 	}
+}
 
-	hdrsz = dynamic
-		? elf64hdrsizedyn(shared ? NULL : findinterp(), rodatalen > 0)
-		: elf64hdrsize(datalen > 0 || bsslen > 0, rodatalen > 0);
+/* The headers, then the code: every segment's address is known. */
+static void
+layoutcode(Image *im)
+{
+	int i;
+
+	im->hdrsz = im->dynamic
+		? elf64hdrsizedyn(shared ? NULL : findinterp(), im->rodatalen > 0)
+		: elf64hdrsize(im->datalen > 0 || im->bsslen > 0, im->rodatalen > 0);
 	/* Text follows the ELF headers. Align actual virtual addresses,
 	 * not just offsets into code[], before registering any symbols. */
-	codelen = 0;
+	im->codelen = 0;
 	for(i = 0; i < nobjfiles; i++){
-		codelen = objalign((long)elf64base + hdrsz + codelen,
-			objfiles[i].align[Obj6Code]) - (long)elf64base - hdrsz;
-		objfiles[i].codebase = codelen;
-		codelen += objfiles[i].codelen;
+		im->codelen = objalign((long)elf64base + im->hdrsz + im->codelen,
+			objfiles[i].align[Obj6Code]) - (long)elf64base - im->hdrsz;
+		objfiles[i].codebase = im->codelen;
+		im->codelen += objfiles[i].codelen;
 	}
 	/* Dynamic links always get an RW LOAD (GOT/dynsym/.dynamic blob),
 	 * even when the program itself has no globals or BSS. Passing
 	 * hasrw=0 here zeroes seg_data_base and makes builddynblob emit
 	 * DT_* VAs at offset 0 while elf64writedynsyms still maps .data at
 	 * elf64database - builddynlayout then rejects the mismatch. */
-	setseglayout(hdrsz, codelen, rodatalen,
-		datalen > 0 || bsslen > 0 || dynamic);
-	addglobalsym("__init_array_start", Obj6Init, seg_data_base + initstart, 0, "<linker>");
-	addglobalsym("__init_array_end", Obj6Init, seg_data_base + initend, 0, "<linker>");
-	addglobalsym("__fini_array_start", Obj6Fini, seg_data_base + finistart, 0, "<linker>");
-	addglobalsym("__fini_array_end", Obj6Fini, seg_data_base + finiend, 0, "<linker>");
+	setseglayout(im->hdrsz, im->codelen, im->rodatalen,
+		im->datalen > 0 || im->bsslen > 0 || im->dynamic);
+}
+
+/* The symbols the linker itself defines. */
+static void
+linkersyms(Image *im)
+{
+	addglobalsym("__init_array_start", Obj6Init, seg_data_base + im->initstart, 0, "<linker>");
+	addglobalsym("__init_array_end", Obj6Init, seg_data_base + im->initend, 0, "<linker>");
+	addglobalsym("__fini_array_start", Obj6Fini, seg_data_base + im->finistart, 0, "<linker>");
+	addglobalsym("__fini_array_end", Obj6Fini, seg_data_base + im->finiend, 0, "<linker>");
 	/* _DYNAMIC: the image's .dynamic - known once the dynamic blob is
 	 * placed (a dynamic link), the minimal one of a static PIE, else no
 	 * dynamic section at all (any address: nothing reads through it
@@ -3773,632 +3821,803 @@ main(int argc, char *argv[])
 		addglobalsym("__alef_rela_start", Obj6Data, seg_data_base, 0, "<linker>");
 		addglobalsym("__alef_rela_end", Obj6Data, seg_data_base, 0, "<linker>");
 	}
+}
 
-	/*
-	 * Register every global NOW so dyn-import discovery can tell a
-	 * same-link definition from a libc import. BSS addresses are still
-	 * provisional (bssbase is relative within the BSS region until the
-	 * file-backed RW image — including the dyn blob — is finalized);
-	 * they are patched in place below before relocation application.
-	 */
+/* The address of a symbol of f. */
+static long
+symaddr(Image *im, Objfile *f, Obj6Sym *y)
+{
+	uint64_t base;
+
+	if(y->section == Obj6Code)
+		base = (uint64_t)elf64base + (uint64_t)im->hdrsz + (uint64_t)f->codebase;
+	else if(y->section == Obj6Rodata)
+		base = seg_rodata_base + (uint64_t)f->rodatabase;
+	else
+		base = seg_data_base + (uint64_t)objdatabase(f, y->section);
+	return (long)base + y->offset;
+}
+
+/*
+ * Register every global NOW so dyn-import discovery can tell a
+ * same-link definition from a libc import. BSS addresses are still
+ * provisional (bssbase is relative within the BSS region until the
+ * file-backed RW image — including the dyn blob — is finalized);
+ * they are patched in place below before relocation application.
+ */
+static void
+registersyms(Image *im)
+{
+	Obj6Sym *y;
+	int i, j;
+
 	for(i = 0; i < nobjfiles; i++)
-		for(j = 0; j < objfiles[i].nsyms; j++)
-			if(objfiles[i].syms[j].global)
-				addglobalsym(objfiles[i].syms[j].name,
-					objfiles[i].syms[j].section,
-					(long)(objfiles[i].syms[j].section == Obj6Code
-						? (uint64_t)elf64base + (uint64_t)hdrsz + (uint64_t)objfiles[i].codebase
-						: (objfiles[i].syms[j].section == Obj6Rodata
-							? seg_rodata_base + (uint64_t)objfiles[i].rodatabase
-							: seg_data_base + (uint64_t)objdatabase(&objfiles[i], objfiles[i].syms[j].section)))
-					+ objfiles[i].syms[j].offset,
-					objfiles[i].syms[j].weak,
-					objfiles[i].name);
-
-	/* Dynamic-import discovery: for EVERY Reloc that resolves against
-	 * neither this project's own files nor the cross-file global
-	 * table, decide whether it's a legitimate system-libc import
-	 * (this file's own header has the full reasoning) or a genuine
-	 * error - unresolved BEFORE this point always fatal()s here
-	 * (`-d` not given: dynimports[] simply stays empty, same
-	 * behavior as before this feature existed at all). */
-	if(dynamic){
-		for(i = 0; i < nobjfiles; i++){
-			Objfile *f = &objfiles[i];
-
-			for(j = 0; j < f->nrelocs; j++){
-				char *name = f->relocs[j].name;
-
-				if(symfound(f, name))
-					continue;
-				if(f->relocs[j].type == RelPC32 || f->relocs[j].type == RelPlt32)
-					adddynimport(name, 1);
-				else if(f->relocs[j].type == RelGotTpoff32){
-					/* a thread-local variable of another module */
-					adddynimport(name, 0);
-					finddynimport(name)->istls = 1;
-				}else{
-					int isobj;
-
-					/* Absolute relocations are data references.  Accept
-					 * them when the selected shared library exports the
-					 * symbol as an object; the export table, rather than a
-					 * name whitelist, is the authoritative distinction. */
-					if(findlibraryfor(name, &isobj) != NULL && isobj)
-						adddynimport(name, 0);
-					else if(findlibraryfor(name, &isobj) != NULL)
-						/* the ADDRESS of an imported function (`= strncmp`,
-						 * a callback argument): its call stub is the
-						 * canonical address, as for any non-PIE exe */
-						adddynimport(name, 1);
-					else if(shared && f->relocs[j].type != RelPCRel32)
-						/* defined by whatever loads this object:
-						 * reached through the GOT or a symbolic
-						 * pointer, R_X86_64_GLOB_DAT/64 */
-						adddynimport(name, 0);
-					else
-					fatal("undefined symbol '%s' (not a function call, and not one "
-						"of the dynamically exported data symbols), referenced "
-						"in '%s'", name, f->name);
-				}
-			}
+		for(j = 0; j < objfiles[i].nsyms; j++){
+			y = &objfiles[i].syms[j];
+			if(y->global)
+				addglobalsym(y->name, y->section, symaddr(im, &objfiles[i], y),
+					y->weak, objfiles[i].name);
 		}
-		/*
-		 * _start's own real target - see buildstartstub()'s note.
-		 * Only when the driver did not pass `-e`: then we synthesize
-		 * `_start` that calls `__libc_start_main`.  With `-e` (Alef
-		 * crt1.o + static libc.a) plus `-d` for host `.so`s, skip
-		 * the host libc start helper — entry is the linked `_start`
-		 * and dynimports are only for unresolved calls.
-		 */
-		if(entryname == NULL && !shared)
-			adddynimport("__libc_start_main", 0);
-		if(shared || exportdynamic){
-			collectexports();
-			if(versionscript != NULL)
-				versionfilter();
-			if(shared)
-				markexportplt();
-		}
+}
+
+/* Dynamic-import discovery: for EVERY Reloc that resolves against
+ * neither this project's own files nor the cross-file global
+ * table, decide whether it's a legitimate system-libc import
+ * (this file's own header has the full reasoning) or a genuine
+ * error - unresolved BEFORE this point always fatal()s here
+ * (`-d` not given: dynimports[] simply stays empty, same
+ * behavior as before this feature existed at all). */
+static void
+importreloc(Objfile *f, Obj6Reloc *r)
+{
+	char *name = r->name;
+
+	if(symfound(f, name))
+		return;
+	if(r->type == RelPC32 || r->type == RelPlt32)
+		adddynimport(name, 1);
+	else if(r->type == RelGotTpoff32){
+		/* a thread-local variable of another module */
+		adddynimport(name, 0);
+		finddynimport(name)->istls = 1;
+	}else{
+		int isobj;
+
+		/* Absolute relocations are data references.  Accept
+		 * them when the selected shared library exports the
+		 * symbol as an object; the export table, rather than a
+		 * name whitelist, is the authoritative distinction. */
+		if(findlibraryfor(name, &isobj) != NULL && isobj)
+			adddynimport(name, 0);
+		else if(findlibraryfor(name, &isobj) != NULL)
+			/* the ADDRESS of an imported function (`= strncmp`,
+			 * a callback argument): its call stub is the
+			 * canonical address, as for any non-PIE exe */
+			adddynimport(name, 1);
+		else if(shared && r->type != RelPCRel32)
+			/* defined by whatever loads this object:
+			 * reached through the GOT or a symbolic
+			 * pointer, R_X86_64_GLOB_DAT/64 */
+			adddynimport(name, 0);
+		else
+			fatal("undefined symbol '%s' (not a function call, and not one "
+				"of the dynamically exported data symbols), referenced "
+				"in '%s'", name, f->name);
 	}
+}
 
-	code = xmalloc(codelen);
-	memset(code, 0, (size_t)codelen);
-	data = datalen ? xmalloc(datalen) : NULL;
-	rodata = rodatalen ? xmalloc(rodatalen) : NULL;
-	if(data)
-		memset(data, 0, (size_t)datalen);
-	if(rodata)
-		memset(rodata, 0, (size_t)rodatalen);
+/* Everything imported and exported. */
+static void
+dynamicsyms(Image *im)
+{
+	int i, j;
+
+	for(i = 0; i < nobjfiles; i++)
+		for(j = 0; j < objfiles[i].nrelocs; j++)
+			importreloc(&objfiles[i], &objfiles[i].relocs[j]);
+	/*
+	 * _start's own real target - see buildstartstub()'s note.
+	 * Only when the driver did not pass `-e`: then we synthesize
+	 * `_start` that calls `__libc_start_main`.  With `-e` (Alef
+	 * crt1.o + static libc.a) plus `-d` for host `.so`s, skip
+	 * the host libc start helper — entry is the linked `_start`
+	 * and dynimports are only for unresolved calls.
+	 */
+	if(im->entryname == NULL && !shared)
+		adddynimport("__libc_start_main", 0);
+	if(shared || exportdynamic){
+		collectexports();
+		if(versionscript != NULL)
+			versionfilter();
+		if(shared)
+			markexportplt();
+	}
+}
+
+/* The objects' bytes in their places. */
+static void
+loadsections(Image *im)
+{
+	int i;
+
+	im->code = xmalloc(im->codelen);
+	memset(im->code, 0, (size_t)im->codelen);
+	im->data = im->datalen ? xmalloc(im->datalen) : NULL;
+	im->rodata = im->rodatalen ? xmalloc(im->rodatalen) : NULL;
+	if(im->data)
+		memset(im->data, 0, (size_t)im->datalen);
+	if(im->rodata)
+		memset(im->rodata, 0, (size_t)im->rodatalen);
 	for(i = 0; i < nobjfiles; i++){
 		if(objfiles[i].codelen)
-			memcpy(code+objfiles[i].codebase, objfiles[i].code, objfiles[i].codelen);
+			memcpy(im->code+objfiles[i].codebase, objfiles[i].code, objfiles[i].codelen);
 		if(objfiles[i].datalen)
-			memcpy(data+objfiles[i].database, objfiles[i].data, objfiles[i].datalen);
+			memcpy(im->data+objfiles[i].database, objfiles[i].data, objfiles[i].datalen);
 		if(objfiles[i].rodatalen)
-			memcpy(rodata+objfiles[i].rodatabase, objfiles[i].rodata, objfiles[i].rodatalen);
+			memcpy(im->rodata+objfiles[i].rodatabase, objfiles[i].rodata, objfiles[i].rodatalen);
 		if(objfiles[i].initlen)
-			memcpy(data+objfiles[i].initbase, objfiles[i].init, objfiles[i].initlen);
+			memcpy(im->data+objfiles[i].initbase, objfiles[i].init, objfiles[i].initlen);
 		if(objfiles[i].finilen)
-			memcpy(data+objfiles[i].finibase, objfiles[i].fini, objfiles[i].finilen);
+			memcpy(im->data+objfiles[i].finibase, objfiles[i].fini, objfiles[i].finilen);
 		if(objfiles[i].tdatalen)
-			memcpy(data+objfiles[i].tdatabase, objfiles[i].tdata, objfiles[i].tdatalen);
+			memcpy(im->data+objfiles[i].tdatabase, objfiles[i].tdata, objfiles[i].tdatalen);
 	}
+}
 
-	blob = NULL; bloblen = 0; dynoff = 0; nfunc = 0; startstuboff = 0;
-	if(dynamic){
-		long fi;
+/* A stub for every imported function, after the code; their GOT slots are
+ * not placed yet: fillstubs(). */
+static void
+addstubs(Image *im)
+{
+	long fi, nfunc, pltsize;
+	int i;
 
+	nfunc = 0;
+	for(i = 0; i < ndynimports; i++)
+		if(dynimports[i].isfunc)
+			nfunc++;
+
+	/* PLT-style stubs (one per FUNCTION import) + the _start
+	 * stub, appended to code[] - every ORIGINAL rel32 CALL a
+	 * function import needs stays a plain, unchanged direct
+	 * call, now just targeting one of these instead of a real
+	 * function (resolvesym()'s own dynamic-import branch). */
+	/*
+	 * -shared binds lazily, as a shared object normally does (a
+	 * function it names but never calls need not exist when it is
+	 * loaded): a real PLT - PLT0 calling ld.so's resolver through
+	 * GOT[1]/GOT[2], then per function `jmp *GOT[n]; push n; jmp
+	 * PLT0`, each GOT slot starting at its own `push` - instead of
+	 * the executable's bare 6-byte `jmp *GOT[n]` under BIND_NOW.
+	 */
+	pltsize = shared ? Lazyplt0size + Lazypltsize*nfunc : 6*nfunc;
+	im->startstuboff = im->codelen + pltsize;
+	im->code = realloc(im->code, im->codelen + pltsize + Startstubsize);
+	if(im->code == NULL)
+		fatal("out of memory (PLT stubs + _start)");
+	fi = 0;
+	for(i = 0; i < ndynimports; i++){
+		unsigned char *stub;
+
+		if(!dynimports[i].isfunc)
+			continue;
+		dynimports[i].stuboff = shared ? im->codelen + Lazyplt0size + Lazypltsize*fi
+			: im->codelen + 6*fi;
+		stub = im->code + dynimports[i].stuboff;
+		stub[0] = 0xff; stub[1] = 0x25;	/* jmp [rip+disp32] */
+		/* GOT offset not known yet (builddynblob() assigns it
+		 * right below) - patched into `stub+2` right after. */
+		fi++;
+	}
+	im->plt0off = im->codelen;
+	im->codelen += pltsize;
+
+	/* PLT stubs grew .text; recompute segment bases if needed -
+	 * counting the _start stub too, which goes in right before
+	 * the image is written: with segments on consecutive pages
+	 * (a PIE), leaving it out moves .data under the writer */
+	{
+		uint64_t old_ro = seg_rodata_base, old_da = seg_data_base;
+
+		setseglayout(im->hdrsz, im->codelen + (im->entryname == NULL && !shared ? Startstubsize : 0),
+			im->rodatalen, im->datalen > 0 || im->bsslen > 0 || im->dynamic);
+		adjustglobalsymbases(old_ro, old_da);
+	}
+}
+
+static void
+fillstubs(Image *im)
+{
+	int i;
+
+	/* Now that every import's own gotoff is known (builddynblob()
+	 * just assigned them), go back and fill in each stub's own
+	 * disp32 (GOT slot address - seg_data_base+dynblobbase+gotoff
+	 * - relative to the byte right after this 6-byte jmp). */
+	for(i = 0; i < ndynimports; i++){
+		unsigned char *stub;
+		long gotaddr;
+
+		if(!dynimports[i].isfunc)
+			continue;
+		stub = im->code + dynimports[i].stuboff;
+		gotaddr = seg_data_base + dynblobbase + dynimports[i].gotoff;
+		put32(stub+2, (uint32_t)(gotaddr - (elf64base + im->hdrsz + dynimports[i].stuboff + 6)));
+		if(shared){
+			long pltaddr = elf64base + im->hdrsz + dynimports[i].stuboff;
+
+			stub[6] = 0x68;		/* push $n: its .rela.plt index */
+			put32(stub+7, (uint32_t)((dynimports[i].gotoff - 24) / 8));
+			stub[11] = 0xe9;	/* jmp PLT0 */
+			put32(stub+12, (uint32_t)(elf64base + im->hdrsz + im->plt0off - (pltaddr + 16)));
+		}
+	}
+	if(shared){
+		unsigned char *p0 = im->code + im->plt0off;
+		long p0addr = elf64base + im->hdrsz + im->plt0off;
+		long gotplt = seg_data_base + dynblobbase;	/* .got.plt: blob offset 0 */
+
+		p0[0] = 0xff; p0[1] = 0x35;	/* push GOT[1] */
+		put32(p0+2, (uint32_t)(gotplt + 8 - (p0addr + 6)));
+		p0[6] = 0xff; p0[7] = 0x25;	/* jmp *GOT[2] */
+		put32(p0+8, (uint32_t)(gotplt + 16 - (p0addr + 12)));
+		p0[12] = 0x0f; p0[13] = 0x1f; p0[14] = 0x40; p0[15] = 0x00;	/* nop */
+	}
+}
+
+/* GOT, .dynsym, .dynamic and the rest ld.so reads, on pages of their own
+ * after the data. */
+static void
+adddynamic(Image *im)
+{
+	unsigned char *blob;
+	long bloblen;
+	int i;
+
+	/* Set BEFORE builddynblob() runs, not after: every address it
+	 * computes internally (STRTAB/SYMTAB/HASH/PLTGOT/JMPREL/RELA
+	 * and each individual RELA entry's own r_offset) has to be
+	 * the REAL, final absolute one - this blob is appended AFTER
+	 * whatever real global data this program already has of its
+	 * own (datalen, right now, before the append below), so
+	 * "seg_data_base + 0" is only correct when a program has NO
+	 * data of its own at all. Found the hard way: a program with
+	 * real global data (tests/link/dyn_data.l's own trigger)
+	 * linked fine but crashed at load time - ld.so given wrong
+	 * relocation offsets, silently corrupting whatever memory
+	 * actually sat at the WRONG (too-low-by-datalen) address
+	 * instead of ever touching the real GOT slots at all. */
+	/* Start the dynamic structures at a page boundary. Once ld.so has
+	 * applied eager relocations, this entire blob can become RELRO. */
+	dynblobbase = (im->datalen + 4095) & ~4095L;
+	dynhasrodata = im->rodatalen > 0;
+	/* the program's own init/fini arrays too: ld.so runs a shared
+	 * object's, and the C library's start-up reads an executable's
+	 * from DT_INIT_ARRAY */
+	initarray = seg_data_base + im->initstart;
+	initarraysz = im->initend - im->initstart;
+	finiarray = seg_data_base + im->finistart;
+	finiarraysz = im->finiend - im->finistart;
+	blob = builddynblob(&bloblen, &im->dynoff);
+
+	fillstubs(im);
+
+	im->data = im->data ? realloc(im->data, dynblobbase + bloblen) : xmalloc(dynblobbase + bloblen);
+	if(im->data == NULL)
+		fatal("out of memory (dynamic-linking structures)");
+	if(dynblobbase > im->datalen)
+		memset(im->data + im->datalen, 0, (size_t)(dynblobbase - im->datalen));
+	memcpy(im->data + dynblobbase, blob, bloblen);
+	free(blob);
+	if(shared)
+		/* lazy: each function's GOT slot starts at its PLT
+		 * entry's `push` (ld.so adds the load bias) */
 		for(i = 0; i < ndynimports; i++)
 			if(dynimports[i].isfunc)
-				nfunc++;
+				put64(im->data + dynblobbase + dynimports[i].gotoff,
+					(uint64_t)(elf64base + im->hdrsz + dynimports[i].stuboff + 6));
+	im->datalen = (dynblobbase + bloblen + 4095) & ~4095L;
+	im->data = realloc(im->data, im->datalen);
+	if(im->data == NULL)
+		fatal("out of memory (RELRO page padding)");
+	memset(im->data + dynblobbase + bloblen, 0,
+		(size_t)(im->datalen - dynblobbase - bloblen));
+	im->dynoff += dynblobbase;
+	{
+		Globalsym *g = findglobalsym("_DYNAMIC");
 
-		/* PLT-style stubs (one per FUNCTION import) + the _start
-		 * stub, appended to code[] - every ORIGINAL rel32 CALL a
-		 * function import needs stays a plain, unchanged direct
-		 * call, now just targeting one of these instead of a real
-		 * function (resolvesym()'s own dynamic-import branch). */
-		/*
-		 * -shared binds lazily, as a shared object normally does (a
-		 * function it names but never calls need not exist when it is
-		 * loaded): a real PLT - PLT0 calling ld.so's resolver through
-		 * GOT[1]/GOT[2], then per function `jmp *GOT[n]; push n; jmp
-		 * PLT0`, each GOT slot starting at its own `push` - instead of
-		 * the executable's bare 6-byte `jmp *GOT[n]` under BIND_NOW.
-		 */
-		pltsize = shared ? Lazyplt0size + Lazypltsize*nfunc : 6*nfunc;
-		startstuboff = codelen + pltsize;
-		code = realloc(code, codelen + pltsize + Startstubsize);
-		if(code == NULL)
-			fatal("out of memory (PLT stubs + _start)");
-		fi = 0;
-		for(i = 0; i < ndynimports; i++){
-			unsigned char *stub;
-
-			if(!dynimports[i].isfunc)
-				continue;
-			dynimports[i].stuboff = shared ? codelen + Lazyplt0size + Lazypltsize*fi
-				: codelen + 6*fi;
-			stub = code + dynimports[i].stuboff;
-			stub[0] = 0xff; stub[1] = 0x25;	/* jmp [rip+disp32] */
-			/* GOT offset not known yet (builddynblob() assigns it
-			 * right below) - patched into `stub+2` right after. */
-			fi++;
-		}
-		plt0off = codelen;
-		codelen += pltsize;
-
-		/* PLT stubs grew .text; recompute segment bases if needed -
-		 * counting the _start stub too, which goes in right before
-		 * the image is written: with segments on consecutive pages
-		 * (a PIE), leaving it out moves .data under the writer */
-		{
-			uint64_t old_ro = seg_rodata_base, old_da = seg_data_base;
-
-			setseglayout(hdrsz, codelen + (entryname == NULL && !shared ? Startstubsize : 0),
-				rodatalen, datalen > 0 || bsslen > 0 || dynamic);
-			adjustglobalsymbases(old_ro, old_da);
-		}
-
-		/* Set BEFORE builddynblob() runs, not after: every address it
-		 * computes internally (STRTAB/SYMTAB/HASH/PLTGOT/JMPREL/RELA
-		 * and each individual RELA entry's own r_offset) has to be
-		 * the REAL, final absolute one - this blob is appended AFTER
-		 * whatever real global data this program already has of its
-		 * own (datalen, right now, before the append below), so
-		 * "seg_data_base + 0" is only correct when a program has NO
-		 * data of its own at all. Found the hard way: a program with
-		 * real global data (tests/link/dyn_data.l's own trigger)
-		 * linked fine but crashed at load time - ld.so given wrong
-		 * relocation offsets, silently corrupting whatever memory
-		 * actually sat at the WRONG (too-low-by-datalen) address
-		 * instead of ever touching the real GOT slots at all. */
-		/* Start the dynamic structures at a page boundary. Once ld.so has
-		 * applied eager relocations, this entire blob can become RELRO. */
-		dynblobbase = (datalen + 4095) & ~4095L;
-		dynhasrodata = rodatalen > 0;
-		/* the program's own init/fini arrays too: ld.so runs a shared
-		 * object's, and the C library's start-up reads an executable's
-		 * from DT_INIT_ARRAY */
-		initarray = seg_data_base + initstart;
-		initarraysz = initend - initstart;
-		finiarray = seg_data_base + finistart;
-		finiarraysz = finiend - finistart;
-		blob = builddynblob(&bloblen, &dynoff);
-
-		/* Now that every import's own gotoff is known (builddynblob()
-		 * just assigned them), go back and fill in each stub's own
-		 * disp32 (GOT slot address - seg_data_base+dynblobbase+gotoff
-		 * - relative to the byte right after this 6-byte jmp). */
-		for(i = 0; i < ndynimports; i++){
-			unsigned char *stub;
-			long gotaddr;
-
-			if(!dynimports[i].isfunc)
-				continue;
-			stub = code + dynimports[i].stuboff;
-			gotaddr = seg_data_base + dynblobbase + dynimports[i].gotoff;
-			put32(stub+2, (uint32_t)(gotaddr - (elf64base + hdrsz + dynimports[i].stuboff + 6)));
-			if(shared){
-				long pltaddr = elf64base + hdrsz + dynimports[i].stuboff;
-
-				stub[6] = 0x68;		/* push $n: its .rela.plt index */
-				put32(stub+7, (uint32_t)((dynimports[i].gotoff - 24) / 8));
-				stub[11] = 0xe9;	/* jmp PLT0 */
-				put32(stub+12, (uint32_t)(elf64base + hdrsz + plt0off - (pltaddr + 16)));
-			}
-		}
-		if(shared){
-			unsigned char *p0 = code + plt0off;
-			long p0addr = elf64base + hdrsz + plt0off;
-			long gotplt = seg_data_base + dynblobbase;	/* .got.plt: blob offset 0 */
-
-			p0[0] = 0xff; p0[1] = 0x35;	/* push GOT[1] */
-			put32(p0+2, (uint32_t)(gotplt + 8 - (p0addr + 6)));
-			p0[6] = 0xff; p0[7] = 0x25;	/* jmp *GOT[2] */
-			put32(p0+8, (uint32_t)(gotplt + 16 - (p0addr + 12)));
-			p0[12] = 0x0f; p0[13] = 0x1f; p0[14] = 0x40; p0[15] = 0x00;	/* nop */
-		}
-
-		data = data ? realloc(data, dynblobbase + bloblen) : xmalloc(dynblobbase + bloblen);
-		if(data == NULL)
-			fatal("out of memory (dynamic-linking structures)");
-		if(dynblobbase > datalen)
-			memset(data + datalen, 0, (size_t)(dynblobbase - datalen));
-		memcpy(data + dynblobbase, blob, bloblen);
-		free(blob);
-		if(shared)
-			/* lazy: each function's GOT slot starts at its PLT
-			 * entry's `push` (ld.so adds the load bias) */
-			for(i = 0; i < ndynimports; i++)
-				if(dynimports[i].isfunc)
-					put64(data + dynblobbase + dynimports[i].gotoff,
-						(uint64_t)(elf64base + hdrsz + dynimports[i].stuboff + 6));
-		datalen = (dynblobbase + bloblen + 4095) & ~4095L;
-		data = realloc(data, datalen);
-		if(data == NULL)
-			fatal("out of memory (RELRO page padding)");
-		memset(data + dynblobbase + bloblen, 0,
-			(size_t)(datalen - dynblobbase - bloblen));
-		dynoff += dynblobbase;
-		{
-			Globalsym *g = findglobalsym("_DYNAMIC");
-
-			if(g != NULL && strcmp(g->fromfile, "<linker>") == 0)
-				g->addr = seg_data_base + dynoff;
-		}
+		if(g != NULL && strcmp(g->fromfile, "<linker>") == 0)
+			g->addr = seg_data_base + im->dynoff;
 	}
+}
 
-	/*
-	 * BSS follows every file-backed RW byte (initialized data + dyn blob).
-	 * bssbase was relative within the BSS region; make it an offset from
-	 * seg_data_base so symbols and relocs resolve to the loader-extended
-	 * tail of the RW LOAD (p_memsz > p_filesz). Then patch every BSS
-	 * Globalsym that was registered with a provisional address above.
-	 */
-	bsslen = 0;
+/*
+ * BSS follows every file-backed RW byte (initialized data + dyn blob).
+ * bssbase was relative within the BSS region; make it an offset from
+ * seg_data_base so symbols and relocs resolve to the loader-extended
+ * tail of the RW LOAD (p_memsz > p_filesz). Then patch every BSS
+ * Globalsym that was registered with a provisional address above.
+ */
+static void
+placebss(Image *im)
+{
+	Globalsym *g;
+	Obj6Sym *y;
+	int i, j;
+
+	im->bsslen = 0;
 	for(i = 0; i < nobjfiles; i++)
 		if(objfiles[i].bsslen != 0){
-			bsslen = objalign(datalen + bsslen,
-				objfiles[i].align[Obj6Bss] > 8 ? objfiles[i].align[Obj6Bss] : 8) - datalen;
-			objfiles[i].bssbase = datalen + bsslen;
-			bsslen += objfiles[i].bsslen;
+			im->bsslen = objalign(im->datalen + im->bsslen,
+				objfiles[i].align[Obj6Bss] > 8 ? objfiles[i].align[Obj6Bss] : 8) - im->datalen;
+			objfiles[i].bssbase = im->datalen + im->bsslen;
+			im->bsslen += objfiles[i].bsslen;
 		}
 
 	for(i = 0; i < nobjfiles; i++)
-		for(j = 0; j < objfiles[i].nsyms; j++)
-			if(objfiles[i].syms[j].global &&
-			   objfiles[i].syms[j].section == Obj6Bss){
-				Globalsym *g;
+		for(j = 0; j < objfiles[i].nsyms; j++){
+			y = &objfiles[i].syms[j];
+			if(y->global && y->section == Obj6Bss && (g = findglobalsym(y->name)) != NULL)
+				g->addr = symaddr(im, &objfiles[i], y);
+		}
+}
 
-				g = findglobalsym(objfiles[i].syms[j].name);
-				if(g != NULL)
-					g->addr = seg_data_base
-						+ objfiles[i].bssbase
-						+ objfiles[i].syms[j].offset;
-			}
-	if(shared || exportdynamic)
-		fillexports(data);
-
-	krelative = 0;
+/* The static PIE's own tables: layoutrela(). */
+static void
+fillrela(Image *im)
+{
 	if(relatab >= 0)
-		put64(data + relatab, seg_data_base + (uint64_t)relatab);
+		put64(im->data + relatab, seg_data_base + (uint64_t)relatab);
 	if(staticdyn >= 0){
-		put64(data + staticdyn, 0x6ffffffb);		/* DT_FLAGS_1 */
-		put64(data + staticdyn + 8, 0x08000000);	/* DF_1_PIE */
-		put64(data + staticdyn + 16, 0);		/* DT_NULL */
-		put64(data + staticdyn + 24, 0);
+		put64(im->data + staticdyn, 0x6ffffffb);		/* DT_FLAGS_1 */
+		put64(im->data + staticdyn + 8, 0x08000000);	/* DF_1_PIE */
+		put64(im->data + staticdyn + 16, 0);		/* DT_NULL */
+		put64(im->data + staticdyn + 24, 0);
 	}
+}
+
+/* The run-time relocation of the word at base+offset, which holds addr.
+ * checkpie(): only writable data gets here. */
+static void
+addrelative(Image *im, Objfile *f, Obj6Reloc *r, long base, long addr)
+{
+	unsigned char *rela = relatab >= 0
+		? im->data + relatab + 8 + 24*im->krelative++
+		: im->data + dynblobbase + relativeoff + 24*im->krelative++;
+	Dynimport *d = symfound(f, r->name) ? NULL :
+		finddynimport(r->name);
+
+	put64(rela+0, seg_data_base + (uint64_t)base + (uint64_t)r->offset);
+	if(d != NULL){
+		/* another module's symbol: its real address,
+		 * not this image's stub or GOT slot */
+		put64(rela+8, ((uint64_t)(1 + (d - dynimports)) << 32) | 1);	/* R_X86_64_64 */
+		put64(rela+16, (uint64_t)r->addend);
+	}else{
+		put64(rela+8, 8);	/* R_X86_64_RELATIVE */
+		put64(rela+16, (uint64_t)addr);
+	}
+}
+
+/* sym(%rip), sym@GOTPCREL(%rip) and sym@PLT. */
+static void
+relocpcrel(Image *im, Objfile *f, Obj6Reloc *r, unsigned char *slot, long base, long addr)
+{
+	Dynimport *d = symfound(f, r->name) ? NULL :
+		finddynimport(r->name);
+	long p;
+
+	if(d != NULL && !d->isfunc && r->type == RelPCRel32)
+		fatal("'%s': direct PC-relative reference to '%s', which lives in "
+			"another module; it must go through the GOT",
+			objdesc(f), r->name);
+
+	if(r->section == Obj6Code)
+		p = elf64base + im->hdrsz + base;
+	else if(r->section == Obj6Rodata)
+		p = seg_rodata_base + base;
+	else
+		p = seg_data_base + base;
+	if(shared && r->type == RelPlt32){
+		Dynimport *pi = finddynimport(r->name);
+
+		if(pi != NULL && pi->preempt)
+			addr = elf64base + im->hdrsz + pi->stuboff + r->addend;
+	}
+	{
+		Dynexport *e = d == NULL && shared &&
+			r->type == RelGotPCRel32 ?
+			finddynexport(r->name) : NULL;
+
+		if(e != NULL && e->gotoff >= 0){
+			/* markexportgot(): through its real GOT slot */
+			addr = seg_data_base + dynblobbase + e->gotoff +
+				r->addend;
+			patchpcrel(slot, r->type, addr,
+				p + r->offset, 1, f, r->name);
+			return;
+		}
+	}
+	if(d != NULL && d->isfunc && d->agotoff >= 0 &&
+	   r->type == RelGotPCRel32){
+		/* markfuncaddrgot(): the real address, from the GOT */
+		patchpcrel(slot, r->type,
+			seg_data_base + dynblobbase + d->agotoff + r->addend,
+			p + r->offset, 1, f, r->name);
+		return;
+	}
+	patchpcrel(slot, r->type, addr,
+		p + r->offset, d != NULL && !d->isfunc,
+		f, r->name);
+}
+
+/* sym@GOTTPOFF(%rip): a thread-local variable through the GOT. */
+static void
+relocgottpoff(Image *im, Objfile *f, Obj6Reloc *r, unsigned char *slot, long base, long addr)
+{
+	Dynimport *d = symfound(f, r->name) ? NULL :
+		finddynimport(r->name);
+	Tlsgot *tg = d == NULL && shared ? findtlsgot(r->name) : NULL;
+	long p = elf64base + im->hdrsz + base + r->offset;
+	long var = addr - r->addend;
+
+	if(d != NULL){
+		/* another module's: resolvesym() gave its GOT entry */
+		put32(slot, (uint32_t)(addr - p));
+		return;
+	}
+	if(tlsmemsz == 0 || var < (long)(seg_data_base + tlsimage) ||
+	   var >= (long)(seg_data_base + tlsimage + tlsmemsz))
+		fatal("'%s' is not a thread-local variable (referenced as one in '%s')",
+			r->name, objdesc(f));
+	if(tg != NULL){
+		long gotaddr = seg_data_base + dynblobbase + tg->gotoff;
+		unsigned char *rela = im->data + dynblobbase + tg->relaoff;
+
+		put32(slot, (uint32_t)(gotaddr + r->addend - p));
+		put64(rela+0, (uint64_t)gotaddr);
+		put64(rela+8, R_X86_64_TPOFF64);
+		put64(rela+16, (uint64_t)(var - (long)(seg_data_base + tlsimage)));
+		return;
+	}
+	/* it ends up in this executable: back to local-exec,
+	 * `add sym@gottpoff(%rip), %r` -> `add $tpoff, %r` */
+	if(slot[-2] != 0x03 || (slot[-1] & 0xc7) != 0x05 ||
+	   (slot[-3] != 0x48 && slot[-3] != 0x4c))
+		fatal("'%s': GOTTPOFF reference to '%s' is not an add",
+			objdesc(f), r->name);
+	slot[-3] = slot[-3] == 0x4c ? 0x49 : 0x48;
+	slot[-1] = (unsigned char)(0xc0 | ((slot[-1] >> 3) & 7));
+	slot[-2] = 0x81;
+	put32(slot, (uint32_t)(var - (long)(seg_data_base + tlsimage) -
+		((tlsmemsz + Tlsalign - 1) & ~(Tlsalign - 1L))));
+}
+
+static void
+relocate(Image *im, Objfile *f, Obj6Reloc *r)
+{
+	unsigned char *slot;
+	long addr, base, pcrel;
+
+	addr = resolvesym(f, r->name, im->hdrsz);
+	/* Obj6Reloc's own note (obj6.h): a real, self-referencing
+	 * static table's own element address (`&arr[i]` as a
+	 * GLOBAL initializer, native.c's own globalinitval()) -
+	 * `addend` is 0 for every OTHER real reloc (a plain
+	 * symbol's own bare address), so this is a no-op for
+	 * those. */
+	addr += r->addend;
+	base = r->section == Obj6Code ? f->codebase :
+		objdatabase(f, r->section);
+	if(r->section == Obj6Code)
+		slot = im->code + base + r->offset;
+	else if(r->section == Obj6Rodata)
+		slot = im->rodata + base + r->offset;
+	else
+		slot = im->data + base + r->offset;
+	switch(r->type){
+	case RelAbs32:
+		put32(slot, (uint32_t)addr);
+		break;
+	case RelAbs64:
+		put64(slot, (uint64_t)addr);
+		if(pie)
+			addrelative(im, f, r, base, addr);
+		break;
+	case RelPC32:
+		/*
+		 * six.h's own Reloc note: "the last 4 bytes are a
+		 * rel32 relative to the byte right after this
+		 * instruction" - `offset` is the START of that
+		 * 4-byte field (asm6.c's own `pc + len - 4`, see
+		 * its header), so the reference point is this same
+		 * absolute position PLUS 4, exactly mirroring
+		 * asm6.c's own already-correct single-file
+		 * computation, just against the MERGED file's own
+		 * final base instead of a same-file one.
+		 */
+		pcrel = addr - (elf64base + im->hdrsz + f->codebase + r->offset + 4);
+		put32(slot, (uint32_t)pcrel);
+		break;
+	case RelPCRel32:
+	case RelGotPCRel32:
+	case RelPlt32:
+		relocpcrel(im, f, r, slot, base, addr);
+		break;
+	case RelRiscvHi20:
+		checkriscv(f, r, addr);
+		riscv_patch_hi20(slot, (uint64_t)addr);
+		break;
+	case RelRiscvLo12I:
+		riscv_patch_lo12i(slot, (uint64_t)addr);
+		break;
+	case RelRiscvJal:
+		/* RISC-V: relative to insn START, not end (+0 not +4). */
+		pcrel = addr - (elf64base + im->hdrsz + f->codebase + r->offset);
+		checkriscv(f, r, pcrel);
+		riscv_patch_jal(slot, (int32_t)pcrel);
+		break;
+	case RelRiscvBranch:
+		pcrel = addr - (elf64base + im->hdrsz + f->codebase + r->offset);
+		checkriscv(f, r, pcrel);
+		riscv_patch_branch(slot, (int32_t)pcrel);
+		break;
+	case RelRiscvPcrelHi20:
+	case RelRiscvPcrelLo12I:
+		/* S + A - P; the lo12's addend already points P
+		 * back at its auipc */
+		pcrel = addr - (elf64base + im->hdrsz + f->codebase + r->offset);
+		if(pcrel != (long)(int32_t)pcrel)
+			fatal("'%s': PC-relative reference to '%s' out of 32-bit range",
+				objdesc(f), r->name);
+		if(r->type == RelRiscvPcrelHi20)
+			riscv_patch_hi20(slot, (uint64_t)pcrel);
+		else
+			riscv_patch_lo12i(slot, (uint64_t)pcrel);
+		break;
+	case RelGotTpoff32:
+		relocgottpoff(im, f, r, slot, base, addr);
+		break;
+	case RelTpoff32:
+		/* the TLS block ends at the thread pointer */
+		if(tlsmemsz == 0 || addr < (long)(seg_data_base + tlsimage) ||
+		   addr >= (long)(seg_data_base + tlsimage + tlsmemsz))
+			fatal("'%s' is not a thread-local variable (referenced as one in '%s')",
+				r->name, f->name);
+		put32(slot, (uint32_t)(addr - (long)(seg_data_base + tlsimage) -
+			((tlsmemsz + Tlsalign - 1) & ~(Tlsalign - 1L))));
+		break;
+	default:
+		fatal("unknown relocation type (%d) in '%s'",
+			r->type, f->name);
+	}
+}
+
+/*
+ * -m mapfile: an optional, real address <-> symbol listing (one
+ * per line: hex address, section, global/local, name, source
+ * file) - not needed for correctness, purely a debugging aid
+ * (matching a real linker's own `-Map` output) for exactly the
+ * situation that motivated adding it: a crash address inside a
+ * program this large (real, unmodified Lua 5.4) with no other
+ * way to tell which real function it falls inside, this linker's
+ * own output carrying no symbol table of its own at all.
+ */
+static void
+writemap(Image *im)
+{
+	FILE *mf;
+	Objfile *f;
+	Obj6Sym *y;
+	int i, j;
+
+	mf = fopen(im->mappath, "w");
+	if(mf == NULL)
+		fatal("'%s': %s", im->mappath, strerror(errno));
 	for(i = 0; i < nobjfiles; i++){
-		Objfile *f;
-
 		f = &objfiles[i];
-		for(j = 0; j < f->nrelocs; j++){
-			addr = resolvesym(f, f->relocs[j].name, hdrsz);
-			/* Obj6Reloc's own note (obj6.h): a real, self-referencing
-			 * static table's own element address (`&arr[i]` as a
-			 * GLOBAL initializer, native.c's own globalinitval()) -
-			 * `addend` is 0 for every OTHER real reloc (a plain
-			 * symbol's own bare address), so this is a no-op for
-			 * those. */
-			addr += f->relocs[j].addend;
-			base = f->relocs[j].section == Obj6Code ? f->codebase :
-				objdatabase(f, f->relocs[j].section);
-			if(f->relocs[j].section == Obj6Code)
-				slot = code + base + f->relocs[j].offset;
-			else if(f->relocs[j].section == Obj6Rodata)
-				slot = rodata + base + f->relocs[j].offset;
-			else
-				slot = data + base + f->relocs[j].offset;
-			switch(f->relocs[j].type){
-			case RelAbs32:
-				put32(slot, (uint32_t)addr);
-				break;
-			case RelAbs64:
-				put64(slot, (uint64_t)addr);
-				if(pie){
-					/* checkpie(): only writable data gets here */
-					unsigned char *rela = relatab >= 0
-						? data + relatab + 8 + 24*krelative++
-						: data + dynblobbase + relativeoff + 24*krelative++;
-					Dynimport *d = symfound(f, f->relocs[j].name) ? NULL :
-						finddynimport(f->relocs[j].name);
-
-					put64(rela+0, seg_data_base + (uint64_t)base + (uint64_t)f->relocs[j].offset);
-					if(d != NULL){
-						/* another module's symbol: its real address,
-						 * not this image's stub or GOT slot */
-						put64(rela+8, ((uint64_t)(1 + (d - dynimports)) << 32) | 1);	/* R_X86_64_64 */
-						put64(rela+16, (uint64_t)f->relocs[j].addend);
-					}else{
-						put64(rela+8, 8);	/* R_X86_64_RELATIVE */
-						put64(rela+16, (uint64_t)addr);
-					}
-				}
-				break;
-			case RelPC32:
-				/*
-				 * six.h's own Reloc note: "the last 4 bytes are a
-				 * rel32 relative to the byte right after this
-				 * instruction" - `offset` is the START of that
-				 * 4-byte field (asm6.c's own `pc + len - 4`, see
-				 * its header), so the reference point is this same
-				 * absolute position PLUS 4, exactly mirroring
-				 * asm6.c's own already-correct single-file
-				 * computation, just against the MERGED file's own
-				 * final base instead of a same-file one.
-				 */
-				pcrel = addr - (elf64base + hdrsz + f->codebase + f->relocs[j].offset + 4);
-				put32(slot, (uint32_t)pcrel);
-				break;
-			case RelPCRel32:
-			case RelGotPCRel32:
-			case RelPlt32:
-				{
-					Dynimport *d = symfound(f, f->relocs[j].name) ? NULL :
-						finddynimport(f->relocs[j].name);
-					long p;
-
-					if(d != NULL && !d->isfunc && f->relocs[j].type == RelPCRel32)
-						fatal("'%s': direct PC-relative reference to '%s', which lives in "
-							"another module; it must go through the GOT",
-							objdesc(f), f->relocs[j].name);
-
-					if(f->relocs[j].section == Obj6Code)
-						p = elf64base + hdrsz + base;
-					else if(f->relocs[j].section == Obj6Rodata)
-						p = seg_rodata_base + base;
-					else
-						p = seg_data_base + base;
-					if(shared && f->relocs[j].type == RelPlt32){
-						Dynimport *pi = finddynimport(f->relocs[j].name);
-
-						if(pi != NULL && pi->preempt)
-							addr = elf64base + hdrsz + pi->stuboff + f->relocs[j].addend;
-					}
-					{
-						Dynexport *e = d == NULL && shared &&
-							f->relocs[j].type == RelGotPCRel32 ?
-							finddynexport(f->relocs[j].name) : NULL;
-
-						if(e != NULL && e->gotoff >= 0){
-							/* markexportgot(): through its real GOT slot */
-							addr = seg_data_base + dynblobbase + e->gotoff +
-								f->relocs[j].addend;
-							patchpcrel(slot, f->relocs[j].type, addr,
-								p + f->relocs[j].offset, 1, f, f->relocs[j].name);
-							break;
-						}
-					}
-					if(d != NULL && d->isfunc && d->agotoff >= 0 &&
-					   f->relocs[j].type == RelGotPCRel32){
-						/* markfuncaddrgot(): the real address, from the GOT */
-						patchpcrel(slot, f->relocs[j].type,
-							seg_data_base + dynblobbase + d->agotoff + f->relocs[j].addend,
-							p + f->relocs[j].offset, 1, f, f->relocs[j].name);
-						break;
-					}
-					patchpcrel(slot, f->relocs[j].type, addr,
-						p + f->relocs[j].offset, d != NULL && !d->isfunc,
-						f, f->relocs[j].name);
-				}
-				break;
-			case RelRiscvHi20:
-				riscv_patch_hi20(slot, (uint64_t)addr);
-				break;
-			case RelRiscvLo12I:
-				riscv_patch_lo12i(slot, (uint64_t)addr);
-				break;
-			case RelRiscvJal:
-				/* RISC-V: relative to insn START, not end (+0 not +4). */
-				pcrel = addr - (elf64base + hdrsz + f->codebase + f->relocs[j].offset);
-				riscv_patch_jal(slot, (int32_t)pcrel);
-				break;
-			case RelRiscvBranch:
-				pcrel = addr - (elf64base + hdrsz + f->codebase + f->relocs[j].offset);
-				riscv_patch_branch(slot, (int32_t)pcrel);
-				break;
-			case RelRiscvPcrelHi20:
-			case RelRiscvPcrelLo12I:
-				/* S + A - P; the lo12's addend already points P
-				 * back at its auipc */
-				pcrel = addr - (elf64base + hdrsz + f->codebase + f->relocs[j].offset);
-				if(pcrel != (long)(int32_t)pcrel)
-					fatal("'%s': PC-relative reference to '%s' out of 32-bit range",
-						objdesc(f), f->relocs[j].name);
-				if(f->relocs[j].type == RelRiscvPcrelHi20)
-					riscv_patch_hi20(slot, (uint64_t)pcrel);
-				else
-					riscv_patch_lo12i(slot, (uint64_t)pcrel);
-				break;
-			case RelGotTpoff32:
-				{
-					Dynimport *d = symfound(f, f->relocs[j].name) ? NULL :
-						finddynimport(f->relocs[j].name);
-					Tlsgot *tg = d == NULL && shared ? findtlsgot(f->relocs[j].name) : NULL;
-					long p = elf64base + hdrsz + base + f->relocs[j].offset;
-					long var = addr - f->relocs[j].addend;
-
-					if(d != NULL){
-						/* another module's: resolvesym() gave its GOT entry */
-						put32(slot, (uint32_t)(addr - p));
-						break;
-					}
-					if(tlsmemsz == 0 || var < (long)(seg_data_base + tlsimage) ||
-					   var >= (long)(seg_data_base + tlsimage + tlsmemsz))
-						fatal("'%s' is not a thread-local variable (referenced as one in '%s')",
-							f->relocs[j].name, objdesc(f));
-					if(tg != NULL){
-						long gotaddr = seg_data_base + dynblobbase + tg->gotoff;
-						unsigned char *rela = data + dynblobbase + tg->relaoff;
-
-						put32(slot, (uint32_t)(gotaddr + f->relocs[j].addend - p));
-						put64(rela+0, (uint64_t)gotaddr);
-						put64(rela+8, R_X86_64_TPOFF64);
-						put64(rela+16, (uint64_t)(var - (long)(seg_data_base + tlsimage)));
-						break;
-					}
-					/* it ends up in this executable: back to local-exec,
-					 * `add sym@gottpoff(%rip), %r` -> `add $tpoff, %r` */
-					if(slot[-2] != 0x03 || (slot[-1] & 0xc7) != 0x05 ||
-					   (slot[-3] != 0x48 && slot[-3] != 0x4c))
-						fatal("'%s': GOTTPOFF reference to '%s' is not an add",
-							objdesc(f), f->relocs[j].name);
-					slot[-3] = slot[-3] == 0x4c ? 0x49 : 0x48;
-					slot[-1] = (unsigned char)(0xc0 | ((slot[-1] >> 3) & 7));
-					slot[-2] = 0x81;
-					put32(slot, (uint32_t)(var - (long)(seg_data_base + tlsimage) -
-						((tlsmemsz + Tlsalign - 1) & ~(Tlsalign - 1L))));
-				}
-				break;
-			case RelTpoff32:
-				/* the TLS block ends at the thread pointer */
-				if(tlsmemsz == 0 || addr < (long)(seg_data_base + tlsimage) ||
-				   addr >= (long)(seg_data_base + tlsimage + tlsmemsz))
-					fatal("'%s' is not a thread-local variable (referenced as one in '%s')",
-						f->relocs[j].name, f->name);
-				put32(slot, (uint32_t)(addr - (long)(seg_data_base + tlsimage) -
-					((tlsmemsz + Tlsalign - 1) & ~(Tlsalign - 1L))));
-				break;
-			default:
-				fatal("unknown relocation type (%d) in '%s'",
-					f->relocs[j].type, f->name);
-			}
+		for(j = 0; j < f->nsyms; j++){
+			y = &f->syms[j];
+			fprintf(mf, "%016lx %s %s %s (%s)\n", symaddr(im, f, y),
+				y->section == Obj6Code ? "code" :
+					(y->section == Obj6Bss ? "bss" :
+					 (y->section == Obj6Rodata ? "rodata" : "data")),
+				y->global ? "global" : "local", y->name, f->name);
 		}
 	}
+	if(fclose(mf) != 0)
+		fatal("'%s': %s", im->mappath, strerror(errno));
+}
 
-	if(krelative != nrelative)
-		fatal("internal: %ld R_X86_64_RELATIVE entries reserved, %ld filled",
-			nrelative, krelative);
+/* Where the program starts, from the beginning of the code. */
+static long
+entrypoint(Image *im)
+{
+	Globalsym *mainsym;
+	Dynimport *lsm;
 
-	/*
-	 * -m mapfile: an optional, real address <-> symbol listing (one
-	 * per line: hex address, section, global/local, name, source
-	 * file) - not needed for correctness, purely a debugging aid
-	 * (matching a real linker's own `-Map` output) for exactly the
-	 * situation that motivated adding it: a crash address inside a
-	 * program this large (real, unmodified Lua 5.4) with no other
-	 * way to tell which real function it falls inside, this linker's
-	 * own output carrying no symbol table of its own at all.
-	 */
-	if(mappath != NULL){
-		FILE *mf;
-
-		mf = fopen(mappath, "w");
-		if(mf == NULL)
-			fatal("'%s': %s", mappath, strerror(errno));
-		for(i = 0; i < nobjfiles; i++){
-			Objfile *f;
-			int j2;
-
-			f = &objfiles[i];
-			for(j2 = 0; j2 < f->nsyms; j2++){
-				long a;
-
-				a = (long)(f->syms[j2].section == Obj6Code
-					? (uint64_t)elf64base + (uint64_t)hdrsz + (uint64_t)f->codebase
-					: (f->syms[j2].section == Obj6Rodata
-						? seg_rodata_base + (uint64_t)f->rodatabase
-						: seg_data_base + (uint64_t)objdatabase(f, f->syms[j2].section)))
-					+ f->syms[j2].offset;
-				fprintf(mf, "%016lx %s %s %s (%s)\n", a,
-					f->syms[j2].section == Obj6Code ? "code" :
-						(f->syms[j2].section == Obj6Bss ? "bss" :
-						 (f->syms[j2].section == Obj6Rodata ? "rodata" : "data")),
-					f->syms[j2].global ? "global" : "local",
-					f->syms[j2].name, f->name);
-			}
-		}
-		if(fclose(mf) != 0)
-			fatal("'%s': %s", mappath, strerror(errno));
-	}
-
-	mainsym = findglobalsym(entryname != NULL ? entryname : "main");
+	mainsym = findglobalsym(im->entryname != NULL ? im->entryname : "main");
 	if(!shared && (mainsym == NULL || mainsym->section != Obj6Code))
 		fatal("no '%s' symbol found (global, in code) among the input "
-			"files", entryname != NULL ? entryname : "main");
+			"files", im->entryname != NULL ? im->entryname : "main");
 
-	{
-		Elf64Sym *elfsyms;
-		int nelfsyms;
+	if(shared)
+		return 0;	/* no entry point: ld.so runs DT_INIT_ARRAY */
+	if(!im->dynamic || im->entryname != NULL)
+		/* with -d, dynimports for host .so and the entry from `-e`
+		 * (typically Alef crt1 `_start`) */
+		return mainsym->addr - (elf64base + im->hdrsz);
+	lsm = finddynimport("__libc_start_main");
+	buildstartstub(im->code+im->startstuboff, elf64base+im->hdrsz+im->startstuboff,
+		mainsym->addr, seg_data_base+dynblobbase+lsm->gotoff);
+	/* codelen only grew by the PLT stubs' own bytes above - the
+	 * _start stub itself (already accounted for in the buffer's
+	 * own allocation size, xmalloc/realloc above) still needs to
+	 * be included here too, or elf64writedynsyms() silently
+	 * writes codelen bytes and never reaches these last
+	 * Startstubsize ones at all. */
+	im->codelen += Startstubsize;
+	return im->startstuboff;
+}
+
+static void
+writeelf(Image *im)
+{
+	Elf64Sym *elfsyms;
+	int nelfsyms;
 #ifdef ALEF_FEATURE_DWARF
-		DwarfCU *cus;
-		int ncus;
+	DwarfCU *cus;
+	int ncus;
 #endif
-		unsigned char *dwarfinfo, *dwarfabbrev, *dwarfline, *dwarfstr;
-		long dwarfinfosz, dwarfabbrevsz, dwarflinesz, dwarfstrsz;
+	unsigned char *dwarfinfo, *dwarfabbrev, *dwarfline, *dwarfstr;
+	long dwarfinfosz, dwarfabbrevsz, dwarflinesz, dwarfstrsz;
+	long entryoff;
 
-		if(stripsyms){
-			elfsyms = NULL;
-			nelfsyms = 0;
-		}else
-			/* globalsyms[].addr is an absolute virtual address, so the
-			 * sentinel ending the last function must use that same domain. */
-			nelfsyms = buildelfsyms(&elfsyms, elf64base + hdrsz + codelen);
+	if(im->stripsyms){
+		elfsyms = NULL;
+		nelfsyms = 0;
+	}else
+		/* globalsyms[].addr is an absolute virtual address, so the
+		 * sentinel ending the last function must use that same domain. */
+		nelfsyms = buildelfsyms(&elfsyms, elf64base + im->hdrsz + im->codelen);
 
 #ifdef ALEF_FEATURE_DWARF
-		elfhdrsz = hdrsz;
-		ncus = builddwarfcus(&cus, elfcodeaddr, 0);
-		dwarfinfo = dwarfabbrev = dwarfline = dwarfstr = NULL;
-		dwarfinfosz = dwarfabbrevsz = dwarflinesz = dwarfstrsz = 0;
-		if(ncus > 0 && dwarf_build(cus, ncus, 8, &dwarfinfo, &dwarfinfosz,
-		    &dwarfabbrev, &dwarfabbrevsz, &dwarfline, &dwarflinesz,
-		    &dwarfstr, &dwarfstrsz) != 0)
-			fatal("out of memory building DWARF line info");
+	elfhdrsz = im->hdrsz;
+	ncus = builddwarfcus(&cus, elfcodeaddr, 0);
+	dwarfinfo = dwarfabbrev = dwarfline = dwarfstr = NULL;
+	dwarfinfosz = dwarfabbrevsz = dwarflinesz = dwarfstrsz = 0;
+	if(ncus > 0 && dwarf_build(cus, ncus, 8, &dwarfinfo, &dwarfinfosz,
+	    &dwarfabbrev, &dwarfabbrevsz, &dwarfline, &dwarflinesz,
+	    &dwarfstr, &dwarfstrsz) != 0)
+		fatal("out of memory building DWARF line info");
 #else
-		dwarfinfo = dwarfabbrev = dwarfline = dwarfstr = NULL;
-		dwarfinfosz = dwarfabbrevsz = dwarflinesz = dwarfstrsz = 0;
+	dwarfinfo = dwarfabbrev = dwarfline = dwarfstr = NULL;
+	dwarfinfosz = dwarfabbrevsz = dwarflinesz = dwarfstrsz = 0;
 #endif
 
-		if(dynamic){
-			if(shared)
-				entryoff = 0;	/* no entry point: ld.so runs DT_INIT_ARRAY */
-			else if(entryname != NULL){
-				/* Dynimports for host .so; entry from `-e`
-				 * (typically Alef crt1 `_start`). */
-				entryoff = mainsym->addr - (elf64base + hdrsz);
-			}else{
-				Dynimport *lsm;
-
-				lsm = finddynimport("__libc_start_main");
-				buildstartstub(code+startstuboff, elf64base+hdrsz+startstuboff,
-					mainsym->addr, seg_data_base+dynblobbase+lsm->gotoff);
-				/* codelen only grew by the PLT stubs' own bytes above - the
-				 * _start stub itself (already accounted for in the buffer's
-				 * own allocation size, xmalloc/realloc above) still needs to
-				 * be included here too, or elf64writedynsyms() silently
-				 * writes codelen bytes and never reaches these last
-				 * Startstubsize ones at all. */
-				codelen += Startstubsize;
-				entryoff = startstuboff;
-			}
-			if(elf64writedynsyms(outpath, code, codelen, entryoff,
-				rodata, rodatalen,
-				data, datalen,
-				finiend, bsslen, dynoff,
-				shared ? NULL : findinterp(), elfsyms, nelfsyms,
-				dwarfinfo, dwarfinfosz, dwarfabbrev, dwarfabbrevsz,
-				dwarfline, dwarflinesz, dwarfstr, dwarfstrsz, machine) != 0)
-				fatal("elf64writedynsyms('%s'): %s", outpath, strerror(errno));
-		}else{
-			entryoff = mainsym->addr - (elf64base + hdrsz);
-			if(elf64writesyms(outpath, code, codelen, entryoff,
-				rodata, rodatalen,
-				data, datalen,
-				finiend, bsslen, elfsyms, nelfsyms,
-				dwarfinfo, dwarfinfosz, dwarfabbrev, dwarfabbrevsz,
-				dwarfline, dwarflinesz, dwarfstr, dwarfstrsz, machine) != 0)
-				fatal("elf64writesyms('%s'): %s", outpath, strerror(errno));
-		}
+	/* after the symbols: the _start stub it adds is not in them */
+	entryoff = entrypoint(im);
+	if(im->dynamic){
+		if(elf64writedynsyms(im->outpath, im->code, im->codelen, entryoff,
+			im->rodata, im->rodatalen,
+			im->data, im->datalen,
+			im->finiend, im->bsslen, im->dynoff,
+			shared ? NULL : findinterp(), elfsyms, nelfsyms,
+			dwarfinfo, dwarfinfosz, dwarfabbrev, dwarfabbrevsz,
+			dwarfline, dwarflinesz, dwarfstr, dwarfstrsz, im->machine) != 0)
+			fatal("elf64writedynsyms('%s'): %s", im->outpath, strerror(errno));
+	}else{
+		if(elf64writesyms(im->outpath, im->code, im->codelen, entryoff,
+			im->rodata, im->rodatalen,
+			im->data, im->datalen,
+			im->finiend, im->bsslen, elfsyms, nelfsyms,
+			dwarfinfo, dwarfinfosz, dwarfabbrev, dwarfabbrevsz,
+			dwarfline, dwarflinesz, dwarfstr, dwarfstrsz, im->machine) != 0)
+			fatal("elf64writesyms('%s'): %s", im->outpath, strerror(errno));
 	}
+}
 
+static void
+elfimage(Image *im)
+{
+	int i, j;
+
+	if(pie){
+		checkpie();
+		if(!im->dynamic && nrelative > 0 && !objfilesreference("__alef_rela_start"))
+			fatal("-pie without -d: %ld absolute addresses need relocating at start-up, "
+				"but no linked start code applies __alef_rela_start..__alef_rela_end",
+				nrelative);
+	}
+	layoutsections(im);
+	layouttls(im);
+	layoutrela(im);
+	layoutbss(im);
+	layoutcode(im);
+	linkersyms(im);
+	registersyms(im);
+	if(im->dynamic)
+		dynamicsyms(im);
+
+	loadsections(im);
+	if(im->dynamic){
+		addstubs(im);
+		adddynamic(im);
+	}
+	placebss(im);
+	if(shared || exportdynamic)
+		fillexports(im->data);
+	fillrela(im);
+	for(i = 0; i < nobjfiles; i++)
+		for(j = 0; j < objfiles[i].nrelocs; j++)
+			relocate(im, &objfiles[i], &objfiles[i].relocs[j]);
+	if(im->krelative != nrelative)
+		fatal("internal: %ld R_X86_64_RELATIVE entries reserved, %ld filled",
+			nrelative, im->krelative);
+
+	if(im->mappath != NULL)
+		writemap(im);
+	writeelf(im);
+}
+
+#endif /* ALEF_FEATURE_ELF */
+
+int
+main(int argc, char *argv[])
+{
+	static Image image;
+	Image *im = &image;
+	int i;
+
+	argv0 = argv[0];
+	libcpath = getenv("ALEF6LLIBC");
+	if(libcpath != NULL && libcpath[0] == 0)
+		libcpath = NULL;
+	/* CP/M's own real convention for a .com file - linkbin()'s own
+	 * header comment has the full story; overridable via --org= for
+	 * any other bare-metal target this flag serves later. */
+	im->orgaddr = 0x100;
+	/*
+	 * Default matches every existing invocation that never passes
+	 * -march (every test/Makefile rule that links amd64 code) -
+	 * identical behavior to before this flag existed at all
+	 * (the table-driven toolchain's implementation: alef-ld used to
+	 * hardcode EM_X86_64 unconditionally, the same value this default
+	 * now produces).
+	 */
+#ifdef ALEF_FEATURE_ELF
+	im->machine = Elf64MachineX86_64;
+#else
+	im->machine = 0;
+#endif
+
+	for(i = 1; i < argc; i++)
+		option(im, argc, argv, &i);
+	if(im->outpath == NULL || nobjfiles == 0)
+		usage();
+#ifdef ALEF_FEATURE_ELF
+	setmodes(im);
+#endif
+
+	resolvearchives();
+#ifdef ALEF_FEATURE_ELF
+	for(i = 0; i < nobjfiles; i++)
+		if(objfiles[i].elfinput && (im->rawformat || im->machine != Elf64MachineX86_64))
+			fatal("'%s': x86-64 ELF object requires an x86-64 ELF output", objfiles[i].name);
+#endif
+
+	if(ndefsyms && !im->rawformat)
+		fatal("--defsym needs --format=bin");
+	if(debugpath != NULL && !im->rawformat)
+		fatal("--debug needs --format=bin");
+	if(im->rawformat){
+		rawimage(im);
+		return 0;
+	}
+#ifdef ALEF_FEATURE_ELF
+	elfimage(im);
 	return 0;
-#else /* !ALEF_FEATURE_ELF */
-	(void)machine;
-	(void)mappath;
-	(void)dynamic;
-	(void)stripsyms;
-	(void)entryname;
+#else
 	fatal("alef-ld: ELF output not built into this binary; use --format=bin");
 	return 1;
 #endif

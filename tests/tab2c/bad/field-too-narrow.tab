@@ -1,0 +1,4 @@
+; expect: 4: error: instruction 'inc r8': a 2-bit field cannot hold 'r8'
+.ARCH t
+.INCLUDE ../base.tab
+.INSTR inc r:r8 = 000rr100

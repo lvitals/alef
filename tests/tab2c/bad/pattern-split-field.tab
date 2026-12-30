@@ -1,0 +1,4 @@
+; expect: 4: error: byte '0r0rr100': the bits of 'r' are not together
+.ARCH t
+.INCLUDE ../base.tab
+.INSTR inc r:r8 = 0r0rr100

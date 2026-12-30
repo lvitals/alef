@@ -595,11 +595,30 @@ irglobalout(const CompilationContext *context, IrGlobal *g)
 	context->backend->irglobal(context, g);
 }
 
+/* the body of one of this unit's own functions, when it is known */
+static const IrFunction*
+unitbody(const char *name)
+{
+	Deferred *d;
+
+	for(d = deferred; d != nil; d = d->next)
+		if(strcmp(d->name, name) == 0)
+			return ir_function_find(d->m, name);
+	return nil;
+}
+
 static void
 irfuncsout(const CompilationContext *context, IrModule *m)
 {
 	IrFunction *f;
+	char err[256];
 
+	if(context->backend->inlines) {
+		for(f = m->funcs; f != nil; f = f->next)
+			ir_inline(f, unitbody);
+		if(ir_verify(m, err, sizeof err) != 0)
+			fatal("inlining into %s fails verification: %s", m->funcs->name, err);
+	}
 	refmodule(m);
 	for(f = m->funcs; f != nil; f = f->next)
 		if(f->blocks != nil)

@@ -1,0 +1,5 @@
+; expect: 5: error: .FAR: 'jmp' is no instruction of the table
+.ARCH t
+.INCLUDE ../base.tab
+.INSTR nop = 00
+.FAR nop nop jmp

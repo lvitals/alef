@@ -1,0 +1,4 @@
+; expect: 4: error: two operands are called 'r'
+.ARCH t
+.INCLUDE ../base.tab
+.INSTR ld r:r8, r:r8 = 01rrr000

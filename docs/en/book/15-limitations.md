@@ -44,8 +44,10 @@ will discover at run time.
 * **A modest optimiser.** The IR-based back-ends rematerialise constants,
   address stack slots directly, fuse compares with branches, keep locals in
   callee-saved registers on amd64 and lower dense `switch` statements to
-  jump tables (Chapter 4A). There is no inlining, no common-subexpression
-  elimination and no global data-flow analysis. The design orders the work
+  jump tables (Chapter 4A). Only amd64 also inlines small functions, reuses
+  common subexpressions and has a peephole pass, and it does so one block at
+  a time: there is no global data-flow analysis and no real register
+  allocator. The design orders the work
   *correctness first, then optimisation where measurement justifies it*.
 * **The Z80 family** uses a stack/accumulator model (Section 7.2):
   arguments on the stack, values in `HL`. Arguments in registers, frameless

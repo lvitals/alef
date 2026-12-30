@@ -1,0 +1,5 @@
+; expect: 5: error: the .EACH of line 4 has no .END
+.ARCH t
+.INCLUDE ../base.tab
+.EACH cc,n  nz,000  c,011
+.INSTR ret {cc} = 11{n}000

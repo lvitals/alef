@@ -23,10 +23,7 @@
 ; Z80 has NO ModRM equivalent at all: most opcodes instead embed a
 ; 3-bit register code (or, for BIT/RES/SET, a literal 3-bit bit
 ; number) directly into specific bit positions of a literal opcode
-; byte - the real reason isa/tab_runtime.h/alef-as/encode.c gained a
-; new `/f=N:W@S` token this same session (the table-format contract's own
-; note on it) - x86's `+r` only ever folds ONE register into the
-; FIXED low 3 bits, nowhere near general enough.
+; byte - written bit by bit in the records below, `01dddsss`.
 
 .ARCH        8080
 .ENDIAN      little
@@ -34,7 +31,7 @@
 ; word size" the way a real GPR-file CPU has one. 2 (bytes), matching
 ; the address/register-PAIR width (BC/DE/HL/SP/PC), since that's the
 ; width every real absolute address/16-bit immediate in this table
-; actually needs (RelAbs16, `iw` tokens) - the more common convention
+; actually needs (RelAbs16) - the more common convention
 ; for describing a byte-oriented CPU's own "pointer width".
 .WORDSIZE    2
 .INSNALIGN   1
@@ -52,8 +49,8 @@
 ; ---- registers ----
 ; `enc` = the REAL Z80 3-bit (8-bit regs) / 2-bit (register pairs)
 ; field value straight out of the Zilog spec - this is what makes
-; `/f=N:W@S`'s own `g_arch->regs[op->u.reg].enc` folding correct with
-; zero per-register special-casing, same reasoning x86_64.tab's own
+; the bits of a `01dddsss` byte correct with zero per-register
+; special-casing, same reasoning x86_64.tab's own
 ; `enc` note gives for six.h's Rax..R15.
 ;
 ; `(hl)` (memory via HL, no displacement) is declared as an ORDINARY
@@ -105,6 +102,22 @@
 
 .RELOC R_Z80_ADDR16 size=2 pcrel=0
 
+; ---- operand roles ----
+; r8: B/C/D/E/H/L/A and `(hl)` (a register here, enc 6, in the same 3-bit
+; field). rr and qq: BC/DE/HL and, as the field's 11, SP (LD rr,nn, INC rr,
+; ADD HL,rr) or AF (PUSH, POP).
+.ROLE r8     reg  class=R8
+.ROLE rr     reg  class=RR16 class=SP16
+.ROLE qq     reg  class=RR16 class=AF16
+.ROLE imm8   imm  bits=8
+; a symbol's address too: LD HL,table, JP/CALL nn
+.ROLE imm16  imm  bits=16 label
+.ROLE addr16 imm  bits=16 label
+; (nn), apart from LD rr,nn
+.ROLE ripmem abs
+; IN A,(n), OUT (n),A
+.ROLE port   port
+
 ; ---- instruction class and processor ----
 ; i8080: an Intel 8080 instruction (first byte is not one of the
 ; Z80-only opcodes 08 10 18 20 28 30 38 CB D9 DD ED FD). Every
@@ -112,6 +125,9 @@
 .CLASS i8080=0x1
 
 .CPU 8080 classes=i8080
+
+; the conditions of JP/CALL/RET (C is the register's name)
+.KEYWORD nz z nc po pe p m
 
 ; ---- instructions ----
 ; Accumulator implicit (real Z80 syntax always writes it - `ADD A,B` -
@@ -123,16 +139,16 @@
 ; DSL, alef-as's parsing concern, not a requirement to match any real
 ; external assembler's exact spelling).
 
-; LD r,n - 00DDD110, D folded at bits 5:3, then the immediate byte.
-.INSTR ld r8,imm8 06 /f=1:3@3 ib CLASS=i8080
+.CLASS i8080
 
-; LD r,r' - 01DDDSSS, D at bits 5:3, S at bits 2:0 - two /f tokens
-; folding TWO different operands into the SAME literal byte, exactly
-; the real gap /f was added to close.
-.INSTR ld r8,r8 40 /f=1:3@3 /f=2:3@0 CLASS=i8080
+; LD r,n - 00DDD110, D folded at bits 5:3, then the immediate byte.
+.INSTR ld   r:r8, n:imm8 = 00rrr110 n
+
+; LD r,r' - 01DDDSSS, D at bits 5:3, S at bits 2:0.
+.INSTR ld   d:r8, s:r8 = 01dddsss
 
 ; LD rr,nn - 00PP0001, P at bits 5:4 (a 2-bit field - width=2).
-.INSTR ld rr,imm16 01 /f=1:2@4 iw CLASS=i8080
+.INSTR ld   r:rr, n:imm16 = 00rr0001 n
 
 ; `LD (nn),HL` (0x22 + 2-byte LE absolute address, HL implicit - the
 ; real, fixed, non-folded encoding) - own mnemonic (not "ld", to avoid
@@ -143,26 +159,23 @@
 ; word from guest memory 0x0080 (../cpm/cpm.c:2196) - `sthl 0x0080`
 ; is how a real test program's own last instruction writes its result
 ; there before terminating.
-.INSTR sthl addr16 22 iw CLASS=i8080
+.INSTR sthl n:addr16 = 22 n
 ; `ld hl,(nn)` with a literal address - the counterpart of sthl (`ld hl,(sym)`
 ; only takes a symbol); used for 8080-style code that carries absolute addresses.
-.INSTR ldhl addr16 2A iw CLASS=i8080
+.INSTR ldhl n:addr16 = 2A n
 
 ; INC r / DEC r - 00RRR100 / 00RRR101, R at bits 5:3.
-.INSTR inc r8 04 /f=1:3@3 CLASS=i8080
-.INSTR dec r8 05 /f=1:3@3 CLASS=i8080
+.INSTR inc  r:r8 = 00rrr100
+.INSTR dec  r:r8 = 00rrr101
 
 ; ALU A,r (accumulator implicit, see this table's own header note) -
 ; 10OOORRR, R at bits 2:0. O (the operation - ADD=0,ADC=1,SUB=2,
 ; SBC=3,AND=4,XOR=5,OR=6,CP=7) is baked into each mnemonic's own base
 ; byte, not folded - it's a MNEMONIC choice (which real instruction
 ; this is), never a per-assembly-operand value.
-.INSTR add r8 80 /f=1:3@0 CLASS=i8080
-.INSTR sub r8 90 /f=1:3@0 CLASS=i8080
-.INSTR and r8 A0 /f=1:3@0 CLASS=i8080
-.INSTR xor r8 A8 /f=1:3@0 CLASS=i8080
-.INSTR or  r8 B0 /f=1:3@0 CLASS=i8080
-.INSTR cp  r8 B8 /f=1:3@0 CLASS=i8080
+.EACH op,n  add,000  sub,010  and,100  xor,101  or,110  cp,111
+.INSTR {op} r:r8 = 10{n}rrr
+.END
 
 ; ALU A,n - message 1 groups 5/8's own immediate forms (ADC/SBC's own
 ; immediate siblings, CE/DE, are declared right after they exist below
@@ -170,20 +183,17 @@
 ; file). Each is its own fixed opcode (no shared base+fold pattern the
 ; way the register forms have - the immediate forms were never part
 ; of the 10OOORRR scheme to begin with).
-.INSTR add imm8 C6 ib CLASS=i8080
-.INSTR sub imm8 D6 ib CLASS=i8080
-.INSTR and imm8 E6 ib CLASS=i8080
-.INSTR xor imm8 EE ib CLASS=i8080
-.INSTR or  imm8 F6 ib CLASS=i8080
-.INSTR cp  imm8 FE ib CLASS=i8080
+.EACH op,n  add,000  sub,010  and,100  xor,101  or,110  cp,111
+.INSTR {op} n:imm8 = 11{n}110 n
+.END
 
 ; PUSH qq / POP qq - 11PP0101 / 11PP0001, P at bits 5:4.
-.INSTR push qq C5 /f=1:2@4 CLASS=i8080
-.INSTR pop  qq C1 /f=1:2@4 CLASS=i8080
+.INSTR push r:qq = 11rr0101
+.INSTR pop  r:qq = 11rr0001
 
 ; CALL nn / RET - CD + 2-byte LE absolute address / C9, no folding.
-.INSTR call addr16 CD iw CLASS=i8080
-.INSTR ret "" C9 CLASS=i8080
+.INSTR call n:addr16 = CD n
+.INSTR ret           = C9
 
 ; RST 0 - 0xC7, a single fixed literal byte (real Z80 "restart"
 ; encoding is 11ttt111, t=vector/8 - only vector 0 is declared here,
@@ -191,28 +201,28 @@
 ; own warm-boot vector, ../cpm/cpm.c's own real program-termination
 ; trap (confirmed this session, cpm.c:2188-2196) - the other 7 real
 ; RST vectors have no trigger in this test program at all).
-.INSTR rst0 "" C7 CLASS=i8080
+.INSTR rst0 = C7
 
 ; ---- Phase 1: rest of the documented, non-indexed (no IX/IY) set ----
 
 ; ADC/SBC A,r - same 10OOORRR pattern as the existing ADD/SUB/AND/
 ; XOR/OR/CP r8 records, O=1(ADC)/3(SBC).
-.INSTR adc r8 88 /f=1:3@0 CLASS=i8080
-.INSTR sbc r8 98 /f=1:3@0 CLASS=i8080
-.INSTR adc imm8 CE ib CLASS=i8080
-.INSTR sbc imm8 DE ib CLASS=i8080
+.INSTR adc  r:r8   = 10001rrr
+.INSTR sbc  r:r8   = 10011rrr
+.INSTR adc  n:imm8 = CE n
+.INSTR sbc  n:imm8 = DE n
 
 ; LD A,(BC)/(DE) and LD (BC)/(DE),A - fully fixed, no fold (real Z80
 ; has no OTHER register pair usable here) - dedicated mnemonics, same
 ; "st"-prefix-means-store convention `sthl` already established.
-.INSTR ldabc "" 0A CLASS=i8080
-.INSTR ldade "" 1A CLASS=i8080
-.INSTR stabc "" 02 CLASS=i8080
-.INSTR stade "" 12 CLASS=i8080
+.INSTR ldabc = 0A
+.INSTR ldade = 1A
+.INSTR stabc = 02
+.INSTR stade = 12
 
 ; LD A,(nn) / LD (nn),A - real absolute addressing, addr16 role.
-.INSTR lda addr16 3A iw CLASS=i8080
-.INSTR sta addr16 32 iw CLASS=i8080
+.INSTR lda  n:addr16 = 3A n
+.INSTR sta  n:addr16 = 32 n
 
 ; LD HL,(nn) (load - the existing `sthl` is the STORE direction, 0x22;
 ; this is the matching LOAD, 0x2A) plus `ld addr16,hl` as an
@@ -233,99 +243,90 @@
 ; (`ld addr16,hl`/`sthl`, opcode 0x22) has no such competing
 ; interpretation to disambiguate from (storing TO a computed address
 ; is unambiguous either way) - stays plain `addr16`, no parens needed.
-.INSTR ld hl,ripmem 2A iw CLASS=i8080
-.INSTR ld addr16,hl 22 iw=1 CLASS=i8080
+.INSTR ld   hl, m:ripmem = 2A m
+.INSTR ld   n:addr16, hl = 22 n
 
 ; LD SP,HL - fixed, no fold.
-.INSTR ld sp,hl F9 CLASS=i8080
+.INSTR ld   sp, hl = F9
 
 ; EX DE,HL (both operands literal-named registers, no fold needed at
 ; all) / EX (SP),HL (dedicated mnemonic - "the real SP-relative memory
 ; operand" doesn't fit any role that exists yet; not worth building
 ; machinery for one instruction).
-.INSTR ex de,hl EB CLASS=i8080
-.INSTR exsphl "" E3 CLASS=i8080
+.INSTR ex   de, hl = EB
+.INSTR exsphl      = E3
 
 ; ADD HL,rr - 00pp1001, P folded @4 (ADC/SBC HL,rr are Z80: z80.tab).
-.INSTR add hl,rr 09 /f=2:2@4 CLASS=i8080
+.INSTR add  hl, r:rr = 00rr1001
 
 ; INC/DEC rr (16-bit) - 00pp0011/00pp1011, P folded @4.
-.INSTR inc rr 03 /f=1:2@4 CLASS=i8080
-.INSTR dec rr 0B /f=1:2@4 CLASS=i8080
+.INSTR inc  r:rr = 00rr0011
+.INSTR dec  r:rr = 00rr1011
 
 ; Accumulator special ops / rotates - all fully fixed, no operands
 ; (NEG is Z80: z80.tab).
-.INSTR daa  "" 27 CLASS=i8080
-.INSTR cpl  "" 2F CLASS=i8080
-.INSTR ccf  "" 3F CLASS=i8080
-.INSTR scf  "" 37 CLASS=i8080
-.INSTR rlca "" 07 CLASS=i8080
-.INSTR rla  "" 17 CLASS=i8080
-.INSTR rrca "" 0F CLASS=i8080
-.INSTR rra  "" 1F CLASS=i8080
+.INSTR daa  = 27
+.INSTR cpl  = 2F
+.INSTR ccf  = 3F
+.INSTR scf  = 37
+.INSTR rlca = 07
+.INSTR rla  = 17
+.INSTR rrca = 0F
+.INSTR rra  = 1F
 
 ; JP nn / JP cc,nn - C3 (unconditional) / 11ccc010 (8 real conditions,
 ; own mnemonic per condition - same reasoning `jrz`/`jrnz` already
 ; established: a real "condition operand" would need its own operand
 ; kind, and "C" collides with the real C register's own name).
-.INSTR jp addr16 C3 iw CLASS=i8080
-.INSTR jpnz addr16 C2 iw CLASS=i8080
+.INSTR jp   n:addr16 = C3 n
+.INSTR jpnz n:addr16 = C2 n
 ; DEC B and JP NZ,nn as one instruction, for the code generator: a counted
 ; loop whose jump the Z80 assembles as DJNZ when the label is within reach
 ; (the flags are those of DEC B, or untouched: the generator writes it
 ; only where they are dead).
-.INSTR djpnz addr16 05 C2 iw CLASS=i8080
-.INSTR jpz  addr16 CA iw CLASS=i8080
-.INSTR jpnc addr16 D2 iw CLASS=i8080
-.INSTR jpc  addr16 DA iw CLASS=i8080
-.INSTR jppo addr16 E2 iw CLASS=i8080
-.INSTR jppe addr16 EA iw CLASS=i8080
-.INSTR jpp  addr16 F2 iw CLASS=i8080
-.INSTR jpm  addr16 FA iw CLASS=i8080
-.INSTR jphl "" E9 CLASS=i8080
+.INSTR djpnz n:addr16 = 05 C2 n
+.EACH op,n  jpz,001  jpnc,010  jpc,011  jppo,100  jppe,101  jpp,110  jpm,111
+.INSTR {op} n:addr16 = 11{n}010 n
+.END
+.INSTR jphl = E9
 
 ; CALL cc,nn - 11ccc100, own mnemonic per condition (unconditional
 ; `call` already existed before this session's expansion).
-.INSTR callnz addr16 C4 iw CLASS=i8080
-.INSTR callz  addr16 CC iw CLASS=i8080
-.INSTR callnc addr16 D4 iw CLASS=i8080
-.INSTR callc  addr16 DC iw CLASS=i8080
-.INSTR callpo addr16 E4 iw CLASS=i8080
-.INSTR callpe addr16 EC iw CLASS=i8080
-.INSTR callp  addr16 F4 iw CLASS=i8080
-.INSTR callm  addr16 FC iw CLASS=i8080
+.EACH op,n  callnz,000  callz,001  callnc,010  callc,011  callpo,100  callpe,101  callp,110  callm,111
+.INSTR {op} n:addr16 = 11{n}100 n
+.END
 
 ; RET cc - 11ccc000, own mnemonic per condition (unconditional `ret`
 ; already existed).
-.INSTR retnz "" C0 CLASS=i8080
-.INSTR retz  "" C8 CLASS=i8080
-.INSTR retnc "" D0 CLASS=i8080
-.INSTR retc  "" D8 CLASS=i8080
-.INSTR retpo "" E0 CLASS=i8080
-.INSTR retpe "" E8 CLASS=i8080
-.INSTR retp  "" F0 CLASS=i8080
-.INSTR retm  "" F8 CLASS=i8080
+.INSTR retnz = C0
+.INSTR retz  = C8
+.INSTR retnc = D0
+.INSTR retc  = D8
+.INSTR retpo = E0
+.INSTR retpe = E8
+.INSTR retp  = F0
+.INSTR retm  = F8
 
 ; RST - the other 7 real vectors (RST 0 already existed, this
 ; session's own original trigger - CP/M's warm-boot vector).
-.INSTR rst8  "" CF CLASS=i8080
-.INSTR rst16 "" D7 CLASS=i8080
-.INSTR rst24 "" DF CLASS=i8080
-.INSTR rst32 "" E7 CLASS=i8080
-.INSTR rst40 "" EF CLASS=i8080
-.INSTR rst48 "" F7 CLASS=i8080
-.INSTR rst56 "" FF CLASS=i8080
+.INSTR rst8  = CF
+.INSTR rst16 = D7
+.INSTR rst24 = DF
+.INSTR rst32 = E7
+.INSTR rst40 = EF
+.INSTR rst48 = F7
+.INSTR rst56 = FF
 
 ; CPU control - all fixed (interrupt modes are Z80: z80.tab).
-.INSTR nop  "" 00 CLASS=i8080
-.INSTR halt "" 76 CLASS=i8080
-.INSTR di   "" F3 CLASS=i8080
-.INSTR ei   "" FB CLASS=i8080
+.INSTR nop  = 00
+.INSTR halt = 76
+.INSTR di   = F3
+.INSTR ei   = FB
 
-; IN A,(n) (DB+ib) / OUT (n),A (D3+ib) - the 8080's only port I/O; the
+; IN A,(n) (DB n) / OUT (n),A (D3 n) - the 8080's only port I/O; the
 ; IN r,(C)/OUT (C),r forms are Z80 (z80.tab).
-.INSTR ina imm8 DB ib CLASS=i8080
-.INSTR outa imm8 D3 ib CLASS=i8080
+.INSTR ina  n:imm8 = DB n
+.INSTR outa n:imm8 = D3 n
 
 ; ---- the Zilog syntax of the same instructions ----
 ; Every instruction above in the spelling of the Zilog manual, which
@@ -337,79 +338,47 @@
 ; The condition `c` is the register C written in the same place.
 
 ; JP cc,nn - 11ccc010
-.INSTR jp nz,addr16 C2 iw CLASS=i8080
-.INSTR jp z,addr16  CA iw CLASS=i8080
-.INSTR jp nc,addr16 D2 iw CLASS=i8080
-.INSTR jp c,addr16  DA iw CLASS=i8080
-.INSTR jp po,addr16 E2 iw CLASS=i8080
-.INSTR jp pe,addr16 EA iw CLASS=i8080
-.INSTR jp p,addr16  F2 iw CLASS=i8080
-.INSTR jp m,addr16  FA iw CLASS=i8080
-.INSTR jp (hl) E9 CLASS=i8080
+.EACH cc,n  nz,000  z,001  nc,010  c,011  po,100  pe,101  p,110  m,111
+.INSTR jp   {cc}, n:addr16 = 11{n}010 n
+.END
+.INSTR jp   (hl) = E9
 
 ; CALL cc,nn - 11ccc100
-.INSTR call nz,addr16 C4 iw CLASS=i8080
-.INSTR call z,addr16  CC iw CLASS=i8080
-.INSTR call nc,addr16 D4 iw CLASS=i8080
-.INSTR call c,addr16  DC iw CLASS=i8080
-.INSTR call po,addr16 E4 iw CLASS=i8080
-.INSTR call pe,addr16 EC iw CLASS=i8080
-.INSTR call p,addr16  F4 iw CLASS=i8080
-.INSTR call m,addr16  FC iw CLASS=i8080
+.EACH cc,n  nz,000  z,001  nc,010  c,011  po,100  pe,101  p,110  m,111
+.INSTR call {cc}, n:addr16 = 11{n}100 n
+.END
 
 ; RET cc - 11ccc000
-.INSTR ret nz C0 CLASS=i8080
-.INSTR ret z  C8 CLASS=i8080
-.INSTR ret nc D0 CLASS=i8080
-.INSTR ret c  D8 CLASS=i8080
-.INSTR ret po E0 CLASS=i8080
-.INSTR ret pe E8 CLASS=i8080
-.INSTR ret p  F0 CLASS=i8080
-.INSTR ret m  F8 CLASS=i8080
+.EACH cc,n  nz,000  z,001  nc,010  c,011  po,100  pe,101  p,110  m,111
+.INSTR ret  {cc} = 11{n}000
+.END
 
 ; RST p - 11ttt111, p = 8t
-.INSTR rst 0    C7 CLASS=i8080
-.INSTR rst 8    CF CLASS=i8080
-.INSTR rst 0x10 D7 CLASS=i8080
-.INSTR rst 0x18 DF CLASS=i8080
-.INSTR rst 0x20 E7 CLASS=i8080
-.INSTR rst 0x28 EF CLASS=i8080
-.INSTR rst 0x30 F7 CLASS=i8080
-.INSTR rst 0x38 FF CLASS=i8080
+.EACH v,n  0,000  8,001  0x10,010  0x18,011  0x20,100  0x28,101  0x30,110  0x38,111
+.INSTR rst  {v} = 11{n}111
+.END
 
 ; ALU A,r / A,n with the accumulator written
-.INSTR add a,r8 80 /f=2:3@0 CLASS=i8080
-.INSTR adc a,r8 88 /f=2:3@0 CLASS=i8080
-.INSTR sub a,r8 90 /f=2:3@0 CLASS=i8080
-.INSTR sbc a,r8 98 /f=2:3@0 CLASS=i8080
-.INSTR and a,r8 A0 /f=2:3@0 CLASS=i8080
-.INSTR xor a,r8 A8 /f=2:3@0 CLASS=i8080
-.INSTR or  a,r8 B0 /f=2:3@0 CLASS=i8080
-.INSTR cp  a,r8 B8 /f=2:3@0 CLASS=i8080
-.INSTR add a,imm8 C6 ib CLASS=i8080
-.INSTR adc a,imm8 CE ib CLASS=i8080
-.INSTR sub a,imm8 D6 ib CLASS=i8080
-.INSTR sbc a,imm8 DE ib CLASS=i8080
-.INSTR and a,imm8 E6 ib CLASS=i8080
-.INSTR xor a,imm8 EE ib CLASS=i8080
-.INSTR or  a,imm8 F6 ib CLASS=i8080
-.INSTR cp  a,imm8 FE ib CLASS=i8080
+.EACH op,n  add,000  adc,001  sub,010  sbc,011  and,100  xor,101  or,110  cp,111
+.INSTR {op} a, r:r8   = 10{n}rrr
+.INSTR {op} a, n:imm8 = 11{n}110 n
+.END
 
 ; LD A,(BC)/(DE), LD (BC)/(DE),A
-.INSTR ld a,(bc) 0A CLASS=i8080
-.INSTR ld a,(de) 1A CLASS=i8080
-.INSTR ld (bc),a 02 CLASS=i8080
-.INSTR ld (de),a 12 CLASS=i8080
+.INSTR ld   a, (bc) = 0A
+.INSTR ld   a, (de) = 1A
+.INSTR ld   (bc), a = 02
+.INSTR ld   (de), a = 12
 
 ; LD A,(nn) / LD (nn),A / LD (nn),HL - `(nn)` a symbol, a symbol plus
 ; a constant, or an absolute address
-.INSTR ld a,ripmem  3A iw=2 CLASS=i8080
-.INSTR ld ripmem,a  32 iw=1 CLASS=i8080
-.INSTR ld ripmem,hl 22 iw=1 CLASS=i8080
+.INSTR ld   a, m:ripmem  = 3A m
+.INSTR ld   m:ripmem, a  = 32 m
+.INSTR ld   m:ripmem, hl = 22 m
 
 ; EX (SP),HL
-.INSTR ex (sp),hl E3 CLASS=i8080
+.INSTR ex   (sp), hl = E3
 
 ; IN A,(n) / OUT (n),A
-.INSTR in a,port  DB ib=2 CLASS=i8080
-.INSTR out port,a D3 ib=1 CLASS=i8080
+.INSTR in   a, n:port = DB n
+.INSTR out  n:port, a = D3 n

@@ -1,0 +1,24 @@
+; every kind of operand and field a record may have
+.ARCH t
+.INCLUDE ../base.tab
+.KEYWORD i
+; a register declared after the records that take it
+.INSTR ld   d:r8, s:r8   = 01dddsss
+.INSTR push r:rr         = 11rr0101
+.EACH cc,n  nz,000  c,011
+.INSTR jp   {cc}, n:addr16 = 11{n}010 n
+.INSTR ret  {cc}         = 11{n}000	; twice, once per condition
+.END
+.INSTR call n:addr16     = CD n
+.INSTR jr   e:rel8       = 18 e
+.INSTR ex   (sp), hl     = E3
+.INSTR ld   a, i         = ED 57
+.INSTR rst  0x38         = FF
+.INSTR bit  b:imm3, r:r8 = CB 01bbbrrr
+.INSTR out  n:imm16, a   = D3 n.b
+; a class block, and one record of another class in it
+.CLASS more=0x2
+.CLASS more
+.INSTR nop  = 00
+.INSTR ret  = C9 CLASS=base
+.REG   d R8 2 1

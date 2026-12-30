@@ -157,6 +157,31 @@
 
 ; ---- instruction classes ----
 
+; ---- operand roles ----
+; a register's bits= is its width: "mov al,0" is no `mov reg32,imm32`
+.ROLE reg8   reg   class=GPR bits=8
+.ROLE reg16  reg   class=GPR bits=16
+.ROLE reg32  reg   class=GPR bits=32
+.ROLE reg64  reg   class=GPR bits=64
+.ROLE xmm    reg   class=XMM
+.ROLE st     reg   class=X87
+.ROLE imm8   imm   bits=8
+.ROLE imm32  imm   bits=32
+; the CPU extends the sign: 0xffffffff is no `add reg64,simm32`
+.ROLE simm8  imm   bits=8 signed
+.ROLE simm32 imm   bits=32 signed
+; movabs reg,symbol too
+.ROLE imm64  imm   bits=64 label
+.ROLE mem    sized
+; the size of AT&T's suffix: incl (%rdi)
+.ROLE mem8   sized bits=8
+.ROLE mem16  sized bits=16
+.ROLE mem32  sized bits=32
+.ROLE mem64  sized bits=64
+; [rip+symbol]
+.ROLE ripmem abs
+.ROLE rel32  rel   bits=32
+
 .CLASS base=0x1
 .CLASS sse2=0x2
 .CLASS x87=0x4
@@ -164,35 +189,34 @@
 ; ---- instructions ----
 ; ARGS order is Intel dst,src throughout, matching this table's own
 
-; Legacy high-byte operations. These records deliberately contain no REX.
-.INSTR mov ah,mem 8A /r=1,2 CLASS=base
-.INSTR mov mem,ah 88 /r=2,1 CLASS=base
-.INSTR mov ch,mem 8A /r=1,2 CLASS=base
-.INSTR mov mem,ch 88 /r=2,1 CLASS=base
-.INSTR or  mem,ch 08 /r=2,1 CLASS=base
-.INSTR shl ch,imm8 C0 /4 ib CLASS=base
-; /r=reg,rm convention below (reg operand listed first in the token,
-; not necessarily first in ARGS - see each record).
+.CLASS base
 
-; mov reg64, reg64  ->  REX.W 89 /r  (MOV r/m64, r64: reg field = src = ARGS[2])
-.INSTR mov reg64,reg64 REX.W 89 /r=2,1 CLASS=base
+; Legacy high-byte operations. These records deliberately contain no REX.
+.INSTR mov  ah, m:mem  = 8A modrm(ah,m)
+.INSTR mov  m:mem, ah  = 88 modrm(ah,m)
+.INSTR mov  ch, m:mem  = 8A modrm(ch,m)
+.INSTR mov  m:mem, ch  = 88 modrm(ch,m)
+.INSTR or   m:mem, ch  = 08 modrm(ch,m)
+.INSTR shl  ch, n:imm8 = C0 modrm(4,ch) n
+; modrm(reg,rm) below: the operand of the reg field first, whatever the
+; order of the operands in the source.
+
+; mov reg64, reg64  ->  REX.W 89 /r  (MOV r/m64, r64: reg field = src)
+.INSTR mov  d:reg64, s:reg64 = REX.W 89 modrm(s,d)
 ; mov reg64, imm32  ->  REX.W C7 /0 id  (sign-extended to 64 bits)
-.INSTR mov reg64,imm32 REX.W C7 /0 id CLASS=base
-; mov reg64, mem  ->  REX.W 8B /r  (MOV r64, r/m64: load form, reg=dst=ARGS[1])
-.INSTR mov reg64,mem REX.W 8B /r=1,2 CLASS=base
-; mov mem, reg64  ->  REX.W 89 /r  (store form, reg=src=ARGS[2])
-.INSTR mov mem,reg64 REX.W 89 /r=2,1 CLASS=base
+.INSTR mov  r:reg64, n:simm32 = REX.W C7 modrm(0,r) n
+; mov reg64, mem  ->  REX.W 8B /r  (MOV r64, r/m64: load form, reg=dst)
+.INSTR mov  r:reg64, m:mem = REX.W 8B modrm(r,m)
+; mov mem, reg64  ->  REX.W 89 /r  (store form, reg=src)
+.INSTR mov  m:mem, r:reg64 = REX.W 89 modrm(r,m)
 ; mov reg64, [label] / mov [label], reg64 - a GLOBAL variable's own
-; VALUE, RIP-relative dereference (same /rip=N token ALEAPC uses, just
-; a different opcode - the token is opcode-agnostic ModRM shape only).
-; ARGS role `ripmem` (parse.c's OP_RIPMEM, `[label]` syntax) - NOT
+; VALUE, RIP-relative dereference (modrm() with a ripmem operand).
+; Role `ripmem` (parse.c's OP_RIPMEM, `[label]` syntax) - NOT
 ; `rel32` (a BARE label, OP_LABEL, means "this symbol's address AS A
 ; VALUE", the imm64/lea role, never a dereference - see parse.h's own
-; note on why the two are kept syntactically distinct). Store form
-; needs cd=1 explicit: the label is ARGS[1], not the last operand
-; `cd`'s own default picks.
-.INSTR mov reg64,ripmem REX.W 8B /rip=1 cd RELOC=R_X86_64_PC32@2 CLASS=base
-.INSTR mov ripmem,reg64 REX.W 89 /rip=2 cd=1 RELOC=R_X86_64_PC32@1 CLASS=base
+; note on why the two are kept syntactically distinct).
+.INSTR mov  r:reg64, m:ripmem = REX.W 8B modrm(r,m)@R_X86_64_PC32
+.INSTR mov  m:ripmem, r:reg64 = REX.W 89 modrm(r,m)@R_X86_64_PC32
 
 ; 32-bit siblings of every mov form above - REX? (conditional, only
 ; for an ext reg8-15), never REX.W (that's what WOULD make it 64-bit)
@@ -200,29 +224,29 @@
 ; running the implementation (the table-driven toolchain) against a real .l
 ; file: Inst.width==4 (plain C/Alef `int`) is pervasive in native.c's
 ; own output, not an edge case.
-.INSTR mov reg32,reg32 REX? 89 /r=2,1 CLASS=base
-.INSTR mov reg32,imm32 REX? C7 /0 id CLASS=base
-.INSTR mov mem32,imm32 REX? C7 /0 id CLASS=base
+.INSTR mov  d:reg32, s:reg32 = REX? 89 modrm(s,d)
+.INSTR mov  r:reg32, n:imm32 = REX? B8+r n
+.INSTR mov  m:mem32, n:imm32 = REX? C7 modrm(0,m) n
 ; mov reg8, imm32 - B0+rb ib, NOT the C7 /0 ModRM form above (that one
 ; is only for 16/32/64-bit). native.c's vararg-count convention
-; ("mov al,0" before a variadic call, Inst.width==1) - `ib`, not `id`:
+; ("mov al,0" before a variadic call, Inst.width==1) - `n.b`, one byte:
 ; a real, different immediate WIDTH too, not just a different opcode.
 ; REX8 emits a prefix for extension bits or when encoding 4..7 must
 ; name SPL/BPL/SIL/DIL rather than AH/CH/DH/BH; low-byte AL..BL do not
 ; need a neutral prefix.
-.INSTR mov reg8,imm32  REX8 B0 +rb ib CLASS=base
+.INSTR mov  r:reg8, n:imm32 = REX8 B0+r n.b
 ; mov reg8, reg8 / mov reg8, mem / mov mem, reg8 - the rest of the
 ; byte-width mov family (88/8A, real Intel encoding - asm6.c's own
 ; `opcode--` trick from 89/8B, same family the reg16/reg32/reg64
 ; store/load forms above already use).
-.INSTR mov reg8,reg8 REX8 88 /r=2,1 CLASS=base
-.INSTR mov reg8,mem  REX8 8A /r=1,2 CLASS=base
-.INSTR mov mem,reg8  REX8 88 /r=2,1 CLASS=base
-.INSTR mov reg8,ripmem REX8 8A /rip=1 cd RELOC=R_X86_64_PC32@2 CLASS=base
-.INSTR mov ripmem,reg8 REX8 88 /rip=2 cd=1 RELOC=R_X86_64_PC32@1 CLASS=base
-.INSTR mov reg32,mem   REX? 8B /r=1,2 CLASS=base
-.INSTR mov mem,reg32   REX? 89 /r=2,1 CLASS=base
-.INSTR mov reg32,ripmem REX? 8B /rip=1 cd RELOC=R_X86_64_PC32@2 CLASS=base
+.INSTR mov  d:reg8, s:reg8    = REX8 88 modrm(s,d)
+.INSTR mov  r:reg8, m:mem     = REX8 8A modrm(r,m)
+.INSTR mov  m:mem, r:reg8     = REX8 88 modrm(r,m)
+.INSTR mov  r:reg8, m:ripmem  = REX8 8A modrm(r,m)@R_X86_64_PC32
+.INSTR mov  m:ripmem, r:reg8  = REX8 88 modrm(r,m)@R_X86_64_PC32
+.INSTR mov  r:reg32, m:mem    = REX? 8B modrm(r,m)
+.INSTR mov  m:mem, r:reg32    = REX? 89 modrm(r,m)
+.INSTR mov  r:reg32, m:ripmem = REX? 8B modrm(r,m)@R_X86_64_PC32
 
 ; 16-bit siblings - real x86-64 `short`/Alef `sint` (Inst.width==2,
 ; found running the implementation against real .l programs same as reg8/reg32
@@ -230,22 +254,23 @@
 ; a legacy prefix always precedes REX in the real byte stream) -
 ; just another TOK_BYTE literal, same mechanism as the SSE F2/66
 ; prefixes above, not a new token kind.
-.INSTR mov reg16,reg16 66 REX? 89 /r=2,1 CLASS=base
-.INSTR mov reg16,imm32 66 REX? C7 /0 iw CLASS=base
-.INSTR mov reg16,mem   66 REX? 8B /r=1,2 CLASS=base
-.INSTR mov mem,reg16   66 REX? 89 /r=2,1 CLASS=base
-.INSTR mov reg16,ripmem 66 REX? 8B /rip=1 cd RELOC=R_X86_64_PC32@2 CLASS=base
-.INSTR mov ripmem,reg16 66 REX? 89 /rip=2 cd=1 RELOC=R_X86_64_PC32@1 CLASS=base
-.INSTR mov ripmem,reg32 REX? 89 /rip=2 cd=1 RELOC=R_X86_64_PC32@1 CLASS=base
+.INSTR mov  d:reg16, s:reg16  = 66 REX? 89 modrm(s,d)
+.INSTR mov  r:reg16, n:imm32  = 66 REX? B8+r n.w
+.INSTR mov  r:reg16, m:mem    = 66 REX? 8B modrm(r,m)
+.INSTR mov  m:mem, r:reg16    = 66 REX? 89 modrm(r,m)
+.INSTR mov  r:reg16, m:ripmem = 66 REX? 8B modrm(r,m)@R_X86_64_PC32
+.INSTR mov  m:ripmem, r:reg16 = 66 REX? 89 modrm(r,m)@R_X86_64_PC32
+.INSTR mov  m:ripmem, r:reg32 = REX? 89 modrm(r,m)@R_X86_64_PC32
 
-.INSTR lea reg64,mem REX.W 8D /r=1,2 CLASS=base
+.INSTR lea  r:reg64, m:mem = REX.W 8D modrm(r,m)
+.INSTR lea  r:reg32, m:mem = REX? 8D modrm(r,m)
 ; lea reg64, [rip+label] - RIP-relative form (six.h's own ALEAPC note:
 ; loads a label's runtime ADDRESS as a value, e.g. a function used as
-; a callback). /rip=1 fixes the ModRM rm field at RIP-relative; the cd
-; that follows is the same rel32-to-label machinery jmp/call already
+; a callback). modrm() with a rel32 fixes rm at RIP-relative; the
+; displacement that follows is the same rel32-to-label machinery jmp/call already
 ; use, not a new mechanism.
-.INSTR lea reg64,rel32 REX.W 8D /rip=1 cd RELOC=R_X86_64_PC32@2 CLASS=base
-.INSTR lea reg64,ripmem REX.W 8D /rip=1 cd RELOC=R_X86_64_PC32@2 CLASS=base
+.INSTR lea  r:reg64, e:rel32  = REX.W 8D modrm(r,e)@R_X86_64_PC32
+.INSTR lea  r:reg64, m:ripmem = REX.W 8D modrm(r,m)@R_X86_64_PC32
 
 ; mov reg64, imm64 - the real 64-bit-immediate MOV (opcode B8+rq, not
 ; the C7 /0 ModRM form above, which only ever sign-extends a 32-bit
@@ -255,87 +280,65 @@
 ; absolute address is never known until alef-ld places sections, even
 ; for a symbol defined in this same file (unlike a same-file cd/rel32,
 ; which IS just local arithmetic).
-.INSTR mov reg64,imm64 REX.W B8 +rq iq CLASS=base
+.INSTR mov  r:reg64, n:imm64 = REX.W B8+r n
 
-.INSTR add reg64,reg64 REX.W 01 /r=2,1 CLASS=base
-.INSTR sub reg64,reg64 REX.W 29 /r=2,1 CLASS=base
-.INSTR and reg64,reg64 REX.W 21 /r=2,1 CLASS=base
-.INSTR or  reg64,reg64 REX.W 09 /r=2,1 CLASS=base
-.INSTR xor reg64,reg64 REX.W 31 /r=2,1 CLASS=base
-.INSTR cmp reg64,reg64 REX.W 39 /r=2,1 CLASS=base
+.EACH op,n  add,000  or,001  and,100  sub,101  xor,110  cmp,111
+.INSTR {op} d:reg64, s:reg64 = REX.W 00{n}001 modrm(s,d)
+.END
 
 ; 32-bit siblings (see the `mov reg32,...` block above for why).
-.INSTR add reg32,reg32 REX? 01 /r=2,1 CLASS=base
-.INSTR sub reg32,reg32 REX? 29 /r=2,1 CLASS=base
-.INSTR and reg32,reg32 REX? 21 /r=2,1 CLASS=base
-.INSTR or  reg32,reg32 REX? 09 /r=2,1 CLASS=base
-.INSTR xor reg32,reg32 REX? 31 /r=2,1 CLASS=base
-.INSTR cmp reg32,reg32 REX? 39 /r=2,1 CLASS=base
+.EACH op,n  add,000  or,001  and,100  sub,101  xor,110  cmp,111
+.INSTR {op} d:reg32, s:reg32 = REX? 00{n}001 modrm(s,d)
+.END
 
 ; 16-bit siblings (see the `mov reg16,...` block above for why).
-.INSTR add reg16,reg16 66 REX? 01 /r=2,1 CLASS=base
-.INSTR sub reg16,reg16 66 REX? 29 /r=2,1 CLASS=base
-.INSTR and reg16,reg16 66 REX? 21 /r=2,1 CLASS=base
-.INSTR or  reg16,reg16 66 REX? 09 /r=2,1 CLASS=base
-.INSTR xor reg16,reg16 66 REX? 31 /r=2,1 CLASS=base
-.INSTR cmp reg16,reg16 66 REX? 39 /r=2,1 CLASS=base
-.INSTR test reg16,reg16 66 REX? 85 /r=1,2 CLASS=base
+.EACH op,n  add,000  or,001  and,100  sub,101  xor,110  cmp,111
+.INSTR {op} d:reg16, s:reg16 = 66 REX? 00{n}001 modrm(s,d)
+.END
+.INSTR test d:reg16, s:reg16 = 66 REX? 85 modrm(d,s)
 
 ; 8-bit siblings - real Intel encoding, opcode byte ONE LESS than the
 ; wide form each time (asm6.c's own encregreg(): "if(width==1)
 ; opcode--"), REX8 (byte-register-sensitive), same reasoning as `mov reg8,...`
 ; family above. Real byte/char comparison code (`cmp
 ; al,cl`).
-.INSTR add reg8,reg8 REX8 00 /r=2,1 CLASS=base
-.INSTR sub reg8,reg8 REX8 28 /r=2,1 CLASS=base
-.INSTR and reg8,reg8 REX8 20 /r=2,1 CLASS=base
-.INSTR or  reg8,reg8 REX8 08 /r=2,1 CLASS=base
-.INSTR xor reg8,reg8 REX8 30 /r=2,1 CLASS=base
-.INSTR cmp reg8,reg8 REX8 38 /r=2,1 CLASS=base
+.EACH op,n  add,000  or,001  and,100  sub,101  xor,110  cmp,111
+.INSTR {op} d:reg8, s:reg8 = REX8 00{n}000 modrm(s,d)
+.END
 
 ; Group 1 (opcode 0x81 /digit id): reg64 op= imm32, sign-extended.
 ; Same fixed opcode byte for all six, only the ModRM /digit differs -
 ; real Intel encoding, not something this table invented.
-.INSTR add reg64,imm32 REX.W 81 /0 id CLASS=base
-.INSTR or  reg64,imm32 REX.W 81 /1 id CLASS=base
-.INSTR and reg64,imm32 REX.W 81 /4 id CLASS=base
-.INSTR sub reg64,imm32 REX.W 81 /5 id CLASS=base
-.INSTR xor reg64,imm32 REX.W 81 /6 id CLASS=base
-.INSTR cmp reg64,imm32 REX.W 81 /7 id CLASS=base
+.EACH op,n  add,0  or,1  and,4  sub,5  xor,6  cmp,7
+.INSTR {op} r:reg64, n:simm32 = REX.W 81 modrm({n},r) n
+.END
 
 ; 32-bit siblings.
-.INSTR add reg32,imm32 REX? 81 /0 id CLASS=base
-.INSTR or  reg32,imm32 REX? 81 /1 id CLASS=base
-.INSTR and reg32,imm32 REX? 81 /4 id CLASS=base
-.INSTR sub reg32,imm32 REX? 81 /5 id CLASS=base
-.INSTR xor reg32,imm32 REX? 81 /6 id CLASS=base
-.INSTR cmp reg32,imm32 REX? 81 /7 id CLASS=base
+.EACH op,n  add,0  or,1  and,4  sub,5  xor,6  cmp,7
+.INSTR {op} r:reg32, n:imm32 = REX? 81 modrm({n},r) n
+.END
 
 ; 16-bit siblings.
-.INSTR add reg16,imm32 66 REX? 81 /0 iw CLASS=base
-.INSTR or  reg16,imm32 66 REX? 81 /1 iw CLASS=base
-.INSTR and reg16,imm32 66 REX? 81 /4 iw CLASS=base
-.INSTR sub reg16,imm32 66 REX? 81 /5 iw CLASS=base
-.INSTR xor reg16,imm32 66 REX? 81 /6 iw CLASS=base
-.INSTR cmp reg16,imm32 66 REX? 81 /7 iw CLASS=base
-.INSTR cmp mem16,imm32 66 REX? 81 /7 iw CLASS=base
-.INSTR cmp mem32,imm32 REX? 81 /7 id CLASS=base
-.INSTR not reg32 REX? F7 /2 CLASS=base
-.INSTR not reg64 REX.W F7 /2 CLASS=base
+.EACH op,n  add,0  or,1  and,4  sub,5  xor,6  cmp,7
+.INSTR {op} r:reg16, n:imm32 = 66 REX? 81 modrm({n},r) n.w
+.END
+.INSTR cmp  m:mem16, n:imm32 = 66 REX? 81 modrm(7,m) n.w
+.INSTR cmp  m:mem32, n:imm32 = REX? 81 modrm(7,m) n
+.INSTR not  r:reg32          = REX? F7 modrm(2,r)
+.INSTR not  r:reg64          = REX.W F7 modrm(2,r)
 
-.INSTR imul reg64,reg64 REX.W 0F AF /r=1,2 CLASS=base
-.INSTR imul reg32,reg32 REX? 0F AF /r=1,2 CLASS=base
-.INSTR imul reg16,reg16 66 REX? 0F AF /r=1,2 CLASS=base
+.INSTR imul d:reg64, s:reg64 = REX.W 0F AF modrm(d,s)
+.INSTR imul d:reg32, s:reg32 = REX? 0F AF modrm(d,s)
+.INSTR imul d:reg16, s:reg16 = 66 REX? 0F AF modrm(d,s)
+; r *= constant: IMUL r, r/m, imm32 with the same register twice
+.INSTR imul r:reg64, n:simm32 = REX.W 69 modrm(r,r) n
+.INSTR imul r:reg32, n:imm32 = REX? 69 modrm(r,r) n
 
-.INSTR shl reg64 REX.W D3 /4 CLASS=base
-.INSTR shr reg64 REX.W D3 /5 CLASS=base
-.INSTR sar reg64 REX.W D3 /7 CLASS=base
-.INSTR shl reg32 REX? D3 /4 CLASS=base
-.INSTR shr reg32 REX? D3 /5 CLASS=base
-.INSTR sar reg32 REX? D3 /7 CLASS=base
-.INSTR shl reg16 66 REX? D3 /4 CLASS=base
-.INSTR shr reg16 66 REX? D3 /5 CLASS=base
-.INSTR sar reg16 66 REX? D3 /7 CLASS=base
+.EACH op,n  shl,4  shr,5  sar,7
+.INSTR {op} r:reg64 = REX.W D3 modrm({n},r)
+.INSTR {op} r:reg32 = REX? D3 modrm({n},r)
+.INSTR {op} r:reg16 = 66 REX? D3 modrm({n},r)
+.END
 ; reg8 shift-by-CL is a DIFFERENT opcode, not a REX8-only variant of
 ; the D3 above - a real, confirmed gap found running the implementation's
 ; external_parity measurement against real vix (main.c's own `shr al`
@@ -346,44 +349,36 @@
 ; 16/32/64-bit), the same way 88/89 vs 8A/8B split mov by direction,
 ; not a REX8 varant of D3 - REX8 for the same reason as every other
 ; reg8 form in this table (SPL/BPL/SIL/DIL vs AH/CH/DH/BH).
-.INSTR shl reg8 REX8 D2 /4 CLASS=base
-.INSTR shr reg8 REX8 D2 /5 CLASS=base
-.INSTR sar reg8 REX8 D2 /7 CLASS=base
+.INSTR shl  r:reg8 = REX8 D2 modrm(4,r)
+.INSTR shr  r:reg8 = REX8 D2 modrm(5,r)
+.INSTR sar  r:reg8 = REX8 D2 modrm(7,r)
 
-.INSTR cqo ""       REX.W 99 CLASS=base
-.INSTR idiv reg64   REX.W F7 /7 CLASS=base
-.INSTR div  reg64   REX.W F7 /6 CLASS=base
+.INSTR cqo          = REX.W 99
+.INSTR idiv r:reg64 = REX.W F7 modrm(7,r)
+.INSTR div  r:reg64 = REX.W F7 modrm(6,r)
 ; cdq, not cqo - a DIFFERENT mnemonic for the same opcode byte, no REX
 ; at all (six.h's own ACWD note: "CDQ for a 32-bit dividend, CQO for
 ; 64-bit - same opcode, REX.W is the only difference").
-.INSTR cdq ""       99 CLASS=base
-.INSTR idiv reg32   REX? F7 /7 CLASS=base
-.INSTR div  reg32   REX? F7 /6 CLASS=base
+.INSTR cdq          = 99
+.INSTR idiv r:reg32 = REX? F7 modrm(7,r)
+.INSTR div  r:reg32 = REX? F7 modrm(6,r)
 
-.INSTR push reg64 REX? 50 +rq CLASS=base
-.INSTR pop  reg64 REX? 58 +rq CLASS=base
+.INSTR push r:reg64 = REX? 50+r
+.INSTR pop  r:reg64 = REX? 58+r
 
-.INSTR ret ""     C3 CLASS=base
-.INSTR syscall "" 0F 05 CLASS=base
+.INSTR ret     = C3
+.INSTR syscall = 0F 05
 
 ; call rel32 -> E8 cd, with a relocation when the target is external
-.INSTR call rel32 E8 cd RELOC=R_X86_64_PC32@1 CLASS=base
-.INSTR call reg64 REX? FF /2 CLASS=base
+.INSTR call e:rel32 = E8 e@R_X86_64_PC32
+.INSTR call r:reg64 = REX? FF modrm(2,r)
 
-.INSTR jmp rel32 E9 cd RELOC=R_X86_64_PC32@1 CLASS=base
-.INSTR jmp reg64 REX.W FF /4 CLASS=base
-.INSTR jmp mem REX? FF /4 CLASS=base
-.INSTR je  rel32 0F 84 cd CLASS=base
-.INSTR jne rel32 0F 85 cd CLASS=base
-.INSTR jl  rel32 0F 8C cd CLASS=base
-.INSTR jle rel32 0F 8E cd CLASS=base
-.INSTR jg  rel32 0F 8F cd CLASS=base
-.INSTR jge rel32 0F 8D cd CLASS=base
-.INSTR jb  rel32 0F 82 cd CLASS=base
-.INSTR jbe rel32 0F 86 cd CLASS=base
-.INSTR ja  rel32 0F 87 cd CLASS=base
-.INSTR jae rel32 0F 83 cd CLASS=base
-.INSTR jp  rel32 0F 8A cd CLASS=base
+.INSTR jmp  e:rel32 = E9 e@R_X86_64_PC32
+.INSTR jmp  r:reg64 = REX? FF modrm(4,r)
+.INSTR jmp  m:mem   = REX? FF modrm(4,m)
+.EACH op,n  jb,82  jae,83  je,84  jne,85  jbe,86  ja,87  jp,8A  jl,8C  jge,8D  jle,8E  jg,8F
+.INSTR {op} e:rel32 = 0F {n} e
+.END
 
 ; sign/zero-extend a narrower source into a reg64 destination - three
 ; REAL, separate opcode families (six.h's own AMOVSXD/AMOVZXB/AMOVZXW/
@@ -393,19 +388,19 @@
 ; MOVSX family. REX.W always forced, matching this table's own
 ; reg64-only convention for every other width-parameterized opcode
 ; below (see add/sub/etc above - no reg32 forms modeled either).
-.INSTR movsxd reg64,reg32 REX.W 63    /r=1,2 CLASS=base
-.INSTR movzx  reg64,reg8  REX.W 0F B6 /r=1,2 CLASS=base
-.INSTR movzx  reg64,reg16 REX.W 0F B7 /r=1,2 CLASS=base
-.INSTR movsx  reg64,reg8  REX.W 0F BE /r=1,2 CLASS=base
-.INSTR movsx  reg64,reg16 REX.W 0F BF /r=1,2 CLASS=base
+.INSTR movsxd d:reg64, s:reg32 = REX.W 63 modrm(d,s)
+.INSTR movzx d:reg64, s:reg8   = REX.W 0F B6 modrm(d,s)
+.INSTR movzx d:reg64, s:reg16  = REX.W 0F B7 modrm(d,s)
+.INSTR movsx d:reg64, s:reg8   = REX.W 0F BE modrm(d,s)
+.INSTR movsx d:reg64, s:reg16  = REX.W 0F BF modrm(d,s)
 ; 32-bit DESTINATION siblings (six.h's own note: `width` here is the
 ; DESTINATION's, 4 or 8 - both real, e.g. promoting a char to `int`
 ; before further widening to `long`). No 32-bit movsxd - that opcode
 ; IS the 32->64 widening, a 32-bit destination makes no sense for it.
-.INSTR movzx  reg32,reg8  REX? 0F B6 /r=1,2 CLASS=base
-.INSTR movzx  reg32,reg16 REX? 0F B7 /r=1,2 CLASS=base
-.INSTR movsx  reg32,reg8  REX? 0F BE /r=1,2 CLASS=base
-.INSTR movsx  reg32,reg16 REX? 0F BF /r=1,2 CLASS=base
+.INSTR movzx d:reg32, s:reg8  = REX? 0F B6 modrm(d,s)
+.INSTR movzx d:reg32, s:reg16 = REX? 0F B7 modrm(d,s)
+.INSTR movsx d:reg32, s:reg8  = REX? 0F BE modrm(d,s)
+.INSTR movsx d:reg32, s:reg16 = REX? 0F BF modrm(d,s)
 ; 16-bit DESTINATION - a real, confirmed gap found compiling real Lua
 ; 5.5 (lcode.c/lparser.c both promote a char field to a short local
 ; via `movzx ax,al`) during the implementation's external_parity measurement - 66
@@ -414,11 +409,13 @@
 ; matching movsx reg16,reg8: no real program compiled so far emits
 ; that shape - same "don't build it before a real difference proves
 ; it's needed" rule the rest of this table already follows.
-.INSTR movzx  reg16,reg8  66 REX? 0F B6 /r=1,2 CLASS=base
+.INSTR movzx d:reg16, s:reg8 = 66 REX? 0F B6 modrm(d,s)
+
+.CLASS sse2
 
 ; scalar double SSE2 (F2 0F xx family - see six.h's own AMOVSD note on
 ; why the prefix is unconditional, not width-gated like 66 elsewhere)
-.INSTR movsd xmm,xmm F2 0F 10 /r=1,2 CLASS=sse2
+.INSTR movsd d:xmm, s:xmm = F2 0F 10 modrm(d,s)
 ; movsd xmm, mem / movsd mem, xmm - a float LOCAL's own [rbp+disp] stack
 ; slot (six.h's own AMOVSD note: "EXCEPT AMOVSD's own Dmem/Dabs forms").
 ; REX? here too, unlike the xmm,xmm form above - a real, confirmed bug
@@ -429,32 +426,31 @@
 ; independent of the other operand ever being XMM. Silently omitting
 ; REX here encoded a completely different base register (`[r11+0]`
 ; came out as `[rbx+0]` - same low 3 bits, no REX.B to supply the 4th).
-.INSTR movsd xmm,mem F2 REX? 0F 10 /r=1,2 CLASS=sse2
-.INSTR movsd mem,xmm F2 REX? 0F 11 /r=2,1 CLASS=sse2
+.INSTR movsd r:xmm, m:mem = F2 REX? 0F 10 modrm(r,m)
+.INSTR movsd m:mem, r:xmm = F2 REX? 0F 11 modrm(r,m)
 ; movsd xmm, [label] / movsd [label], xmm - a float GLOBAL's own value,
 ; RIP-relative dereference - same `ripmem` role as `mov`'s own forms above.
-.INSTR movsd xmm,ripmem F2 0F 10 /rip=1 cd RELOC=R_X86_64_PC32@2 CLASS=sse2
-.INSTR movsd ripmem,xmm F2 0F 11 /rip=2 cd=1 RELOC=R_X86_64_PC32@1 CLASS=sse2
-.INSTR addsd xmm,xmm F2 0F 58 /r=1,2 CLASS=sse2
-.INSTR subsd xmm,xmm F2 0F 5C /r=1,2 CLASS=sse2
-.INSTR mulsd xmm,xmm F2 0F 59 /r=1,2 CLASS=sse2
-.INSTR divsd xmm,xmm F2 0F 5E /r=1,2 CLASS=sse2
+.INSTR movsd r:xmm, m:ripmem = F2 0F 10 modrm(r,m)@R_X86_64_PC32
+.INSTR movsd m:ripmem, r:xmm = F2 0F 11 modrm(r,m)@R_X86_64_PC32
+.EACH op,n  addsd,000  mulsd,001  subsd,100  divsd,110
+.INSTR {op} d:xmm, s:xmm = F2 0F 01011{n} modrm(d,s)
+.END
 ; xorpd, not xorsd - real Intel encoding (six.h's own AXORPD note: used
 ; to negate a double, opcode/prefix borrowed from the PACKED double
 ; family same as UCOMISD is, not the scalar F2 one).
-.INSTR xorpd xmm,xmm 66 0F 57 /r=1,2 CLASS=sse2
+.INSTR xorpd d:xmm, s:xmm = 66 0F 57 modrm(d,s)
 ; ucomisd - also the packed-family 66 prefix, not F2 (six.h's own note).
-.INSTR ucomisd xmm,xmm 66 0F 2E /r=1,2 CLASS=sse2
+.INSTR ucomisd d:xmm, s:xmm = 66 0F 2E modrm(d,s)
 ; int<->double conversion - the one opcode pair with one XMM and one GP
 ; operand at once (six.h's own note). REX.W forced: this table only
 ; models the 64-bit-source/dest form, same reg64-only convention as
 ; movsxd/movzx/movsx above.
-.INSTR cvtsi2sd  xmm,reg64 F2 REX.W 0F 2A /r=1,2 CLASS=sse2
-.INSTR cvttsd2si reg64,xmm F2 REX.W 0F 2C /r=1,2 CLASS=sse2
+.INSTR cvtsi2sd d:xmm, s:reg64  = F2 REX.W 0F 2A modrm(d,s)
+.INSTR cvttsd2si d:reg64, s:xmm = F2 REX.W 0F 2C modrm(d,s)
 ; 32-bit SOURCE/DEST siblings (six.h's own note: "int32 or, with rexw,
 ; int64" - both real widths, e.g. `(double)some_int` vs `(double)some_long`).
-.INSTR cvtsi2sd  xmm,reg32 F2 REX? 0F 2A /r=1,2 CLASS=sse2
-.INSTR cvttsd2si reg32,xmm F2 REX? 0F 2C /r=1,2 CLASS=sse2
+.INSTR cvtsi2sd d:xmm, s:reg32  = F2 REX? 0F 2A modrm(d,s)
+.INSTR cvttsd2si d:reg32, s:xmm = F2 REX? 0F 2C modrm(d,s)
 
 ; ---- atomics, barriers and the rest of what GNU inline asm needs ----
 ; (musl's arch/x86_64/{atomic,pthread}_arch.h, written in AT&T syntax; the
@@ -464,258 +460,298 @@
 ; `memNN` additionally requires an AT&T size suffix (`incl`, `orq`) - for
 ; the forms with no register operand to imply the width.
 
+.CLASS base
+
 ; `lock ; insn` arrives as two statements; the prefix byte simply comes
 ; first in the stream, exactly where the CPU wants it.
-.INSTR lock "" F0 CLASS=base
-.INSTR pause "" F3 90 CLASS=base
-.INSTR hlt "" F4 CLASS=base
-.INSTR mfence "" 0F AE F0 CLASS=base
-.INSTR lfence "" 0F AE E8 CLASS=base
-.INSTR sfence "" 0F AE F8 CLASS=base
-.INSTR nop "" 90 CLASS=base
+.INSTR lock   = F0
+.INSTR pause  = F3 90
+.INSTR hlt    = F4
+.INSTR mfence = 0F AE F0
+.INSTR lfence = 0F AE E8
+.INSTR sfence = 0F AE F8
+.INSTR nop    = 90
 
 ; cmpxchg r/m, r  (0F B1 /r) - AT&T `cmpxchg %ecx,(%rdi)`
-.INSTR cmpxchg mem,reg64 REX.W 0F B1 /r=2,1 CLASS=base
-.INSTR cmpxchg mem,reg32 REX? 0F B1 /r=2,1 CLASS=base
+.INSTR cmpxchg m:mem, r:reg64 = REX.W 0F B1 modrm(r,m)
+.INSTR cmpxchg m:mem, r:reg32 = REX? 0F B1 modrm(r,m)
 ; xadd r/m, r  (0F C1 /r)
-.INSTR xadd mem,reg64 REX.W 0F C1 /r=2,1 CLASS=base
-.INSTR xadd mem,reg32 REX? 0F C1 /r=2,1 CLASS=base
+.INSTR xadd m:mem, r:reg64 = REX.W 0F C1 modrm(r,m)
+.INSTR xadd m:mem, r:reg32 = REX? 0F C1 modrm(r,m)
 ; xchg r/m, r  (87 /r) - either operand order is the same instruction
-.INSTR xchg mem,reg64 REX.W 87 /r=2,1 CLASS=base
-.INSTR xchg mem,reg32 REX? 87 /r=2,1 CLASS=base
-.INSTR xchg reg64,mem REX.W 87 /r=1,2 CLASS=base
-.INSTR xchg reg32,mem REX? 87 /r=1,2 CLASS=base
+.INSTR xchg m:mem, r:reg64 = REX.W 87 modrm(r,m)
+.INSTR xchg m:mem, r:reg32 = REX? 87 modrm(r,m)
+.INSTR xchg r:reg64, m:mem = REX.W 87 modrm(r,m)
+.INSTR xchg r:reg32, m:mem = REX? 87 modrm(r,m)
 
 ; read-modify-write on memory with a register source
-.INSTR and mem,reg64 REX.W 21 /r=2,1 CLASS=base
-.INSTR and mem,reg32 REX? 21 /r=2,1 CLASS=base
-.INSTR or  mem,reg64 REX.W 09 /r=2,1 CLASS=base
-.INSTR or  mem,reg32 REX? 09 /r=2,1 CLASS=base
-.INSTR xor mem,reg64 REX.W 31 /r=2,1 CLASS=base
-.INSTR xor mem,reg32 REX? 31 /r=2,1 CLASS=base
-.INSTR add mem,reg64 REX.W 01 /r=2,1 CLASS=base
-.INSTR add mem,reg32 REX? 01 /r=2,1 CLASS=base
-.INSTR add reg64,mem REX.W 03 /r=1,2 CLASS=base
-.INSTR add reg32,mem REX? 03 /r=1,2 CLASS=base
-.INSTR sub mem,reg64 REX.W 29 /r=2,1 CLASS=base
-.INSTR sub mem,reg32 REX? 29 /r=2,1 CLASS=base
-.INSTR sub reg64,mem REX.W 2B /r=1,2 CLASS=base
-.INSTR sub reg32,mem REX? 2B /r=1,2 CLASS=base
-.INSTR test mem,reg64 REX.W 85 /r=2,1 CLASS=base
-.INSTR test mem,reg32 REX? 85 /r=2,1 CLASS=base
+.INSTR and  m:mem, r:reg64 = REX.W 21 modrm(r,m)
+.INSTR and  m:mem, r:reg32 = REX? 21 modrm(r,m)
+.INSTR or   m:mem, r:reg64 = REX.W 09 modrm(r,m)
+.INSTR or   m:mem, r:reg32 = REX? 09 modrm(r,m)
+.INSTR xor  m:mem, r:reg64 = REX.W 31 modrm(r,m)
+.INSTR xor  m:mem, r:reg32 = REX? 31 modrm(r,m)
+.INSTR add  m:mem, r:reg64 = REX.W 01 modrm(r,m)
+.INSTR add  m:mem, r:reg32 = REX? 01 modrm(r,m)
+.INSTR add  r:reg64, m:mem = REX.W 03 modrm(r,m)
+.INSTR add  r:reg32, m:mem = REX? 03 modrm(r,m)
+.INSTR sub  m:mem, r:reg64 = REX.W 29 modrm(r,m)
+.INSTR sub  m:mem, r:reg32 = REX? 29 modrm(r,m)
+.INSTR sub  r:reg64, m:mem = REX.W 2B modrm(r,m)
+.INSTR sub  r:reg32, m:mem = REX? 2B modrm(r,m)
+.INSTR test m:mem, r:reg64 = REX.W 85 modrm(r,m)
+.INSTR test m:mem, r:reg32 = REX? 85 modrm(r,m)
 
 ; ... with an 8-bit immediate (83 /digit ib), size from the AT&T suffix
-.INSTR or  mem32,imm8 REX? 83 /1 ib CLASS=base
-.INSTR or  mem64,imm8 REX.W 83 /1 ib CLASS=base
-.INSTR and mem32,imm8 REX? 83 /4 ib CLASS=base
-.INSTR and mem64,imm8 REX.W 83 /4 ib CLASS=base
-.INSTR and mem8,imm8 REX? 80 /4 ib CLASS=base
-.INSTR add mem32,imm8 REX? 83 /0 ib CLASS=base
-.INSTR add mem64,imm8 REX.W 83 /0 ib CLASS=base
-.INSTR add mem32,imm32 REX? 81 /0 id CLASS=base
-.INSTR sub mem32,imm8 REX? 83 /5 ib CLASS=base
-.INSTR sub mem64,imm8 REX.W 83 /5 ib CLASS=base
+.INSTR or   m:mem32, n:simm8  = REX? 83 modrm(1,m) n
+.INSTR or   m:mem32, n:imm32 = REX? 81 modrm(1,m) n
+.INSTR or   m:mem64, n:simm8  = REX.W 83 modrm(1,m) n
+.INSTR or   m:mem64, n:simm32 = REX.W 81 modrm(1,m) n
+.INSTR and  m:mem32, n:simm8  = REX? 83 modrm(4,m) n
+.INSTR and  m:mem32, n:imm32 = REX? 81 modrm(4,m) n
+.INSTR and  m:mem64, n:simm8  = REX.W 83 modrm(4,m) n
+.INSTR and  m:mem64, n:simm32 = REX.W 81 modrm(4,m) n
+.INSTR and  m:mem8, n:imm8   = REX? 80 modrm(4,m) n
+.INSTR add  m:mem32, n:simm8  = REX? 83 modrm(0,m) n
+.INSTR add  m:mem64, n:simm8  = REX.W 83 modrm(0,m) n
+.INSTR add  m:mem64, n:simm32 = REX.W 81 modrm(0,m) n
+.INSTR add  m:mem32, n:imm32 = REX? 81 modrm(0,m) n
+.INSTR sub  m:mem32, n:simm8  = REX? 83 modrm(5,m) n
+.INSTR sub  m:mem32, n:imm32 = REX? 81 modrm(5,m) n
+.INSTR sub  m:mem64, n:simm8  = REX.W 83 modrm(5,m) n
+.INSTR sub  m:mem64, n:simm32 = REX.W 81 modrm(5,m) n
 
 ; inc / dec (FF /0, FF /1)
-.INSTR inc mem32 REX? FF /0 CLASS=base
-.INSTR inc mem64 REX.W FF /0 CLASS=base
-.INSTR dec mem32 REX? FF /1 CLASS=base
-.INSTR dec mem64 REX.W FF /1 CLASS=base
-.INSTR inc reg32 REX? FF /0 CLASS=base
-.INSTR inc reg64 REX.W FF /0 CLASS=base
-.INSTR dec reg32 REX? FF /1 CLASS=base
-.INSTR dec reg64 REX.W FF /1 CLASS=base
+.INSTR inc  m:mem32 = REX? FF modrm(0,m)
+.INSTR inc  m:mem64 = REX.W FF modrm(0,m)
+.INSTR dec  m:mem32 = REX? FF modrm(1,m)
+.INSTR dec  m:mem64 = REX.W FF modrm(1,m)
+.INSTR inc  r:reg32 = REX? FF modrm(0,r)
+.INSTR inc  r:reg64 = REX.W FF modrm(0,r)
+.INSTR dec  r:reg32 = REX? FF modrm(1,r)
+.INSTR dec  r:reg64 = REX.W FF modrm(1,r)
 
 ; GAS size-suffixed forms whose width cannot be inferred from a register.
-.INSTR movl mem32,imm32 REX? C7 /0 id CLASS=base
-.INSTR popq mem REX? 8F /0 CLASS=base
-.INSTR pushq mem REX? FF /6 CLASS=base
-.INSTR pushq imm32 68 id CLASS=base
-.INSTR movzbq reg64,reg8 REX.W 0F B6 /r=1,2 CLASS=base
+.INSTR movl m:mem32, n:imm32  = REX? C7 modrm(0,m) n
+.INSTR popq m:mem             = REX? 8F modrm(0,m)
+.INSTR pushq m:mem            = REX? FF modrm(6,m)
+.INSTR pushq n:imm32          = 68 n
+.INSTR movzbq d:reg64, s:reg8 = REX.W 0F B6 modrm(d,s)
 
 ; port I/O (musl's <sys/io.h>): fixed accumulator and DX, or an 8-bit port
-.INSTR outb dx,al EE CLASS=base
-.INSTR outw dx,ax 66 EF CLASS=base
-.INSTR outl dx,eax EF CLASS=base
-.INSTR outb imm8,al E6 ib=1 CLASS=base
-.INSTR outw imm8,ax 66 E7 ib=1 CLASS=base
-.INSTR outl imm8,eax E7 ib=1 CLASS=base
-.INSTR inb al,dx EC CLASS=base
-.INSTR inw ax,dx 66 ED CLASS=base
-.INSTR inl eax,dx ED CLASS=base
-.INSTR inb al,imm8 E4 ib CLASS=base
-.INSTR inw ax,imm8 66 E5 ib CLASS=base
-.INSTR inl eax,imm8 E5 ib CLASS=base
+.INSTR outb dx, al      = EE
+.INSTR outw dx, ax      = 66 EF
+.INSTR outl dx, eax     = EF
+.INSTR outb n:imm8, al  = E6 n
+.INSTR outw n:imm8, ax  = 66 E7 n
+.INSTR outl n:imm8, eax = E7 n
+.INSTR inb  al, dx      = EC
+.INSTR inw  ax, dx      = 66 ED
+.INSTR inl  eax, dx     = ED
+.INSTR inb  al, n:imm8  = E4 n
+.INSTR inw  ax, n:imm8  = 66 E5 n
+.INSTR inl  eax, n:imm8 = E5 n
 
 ; string port I/O (used with rep)
-.INSTR insb "" 6C CLASS=base
-.INSTR insw "" 66 6D CLASS=base
-.INSTR insl "" 6D CLASS=base
-.INSTR outsb "" 6E CLASS=base
-.INSTR outsw "" 66 6F CLASS=base
-.INSTR outsl "" 6F CLASS=base
+.INSTR insb  = 6C
+.INSTR insw  = 66 6D
+.INSTR insl  = 6D
+.INSTR outsb = 6E
+.INSTR outsw = 66 6F
+.INSTR outsl = 6F
 
 ; bit scan
-.INSTR bsf reg64,reg64 REX.W 0F BC /r=1,2 CLASS=base
-.INSTR bsf reg32,reg32 REX? 0F BC /r=1,2 CLASS=base
-.INSTR bsr reg64,reg64 REX.W 0F BD /r=1,2 CLASS=base
-.INSTR bsr reg32,reg32 REX? 0F BD /r=1,2 CLASS=base
+.INSTR bsf  d:reg64, s:reg64 = REX.W 0F BC modrm(d,s)
+.INSTR bsf  d:reg32, s:reg32 = REX? 0F BC modrm(d,s)
+.INSTR bsr  d:reg64, s:reg64 = REX.W 0F BD modrm(d,s)
+.INSTR bsr  d:reg32, s:reg32 = REX? 0F BD modrm(d,s)
+
+.CLASS sse2
 
 ; ---- single precision (C `float`): the F3-prefixed SS siblings of the SD
 ; records above, plus the SS<->SD and int<->SS conversions. six.h's
 ; AMOVSD/AADDSD/.../AUCOMISD take `width` 4 for these (asm6.c).
-.INSTR movss xmm,xmm F3 0F 10 /r=1,2 CLASS=sse2
-.INSTR movss xmm,mem F3 REX? 0F 10 /r=1,2 CLASS=sse2
-.INSTR movss mem,xmm F3 REX? 0F 11 /r=2,1 CLASS=sse2
-.INSTR movss xmm,ripmem F3 0F 10 /rip=1 cd RELOC=R_X86_64_PC32@2 CLASS=sse2
-.INSTR movss ripmem,xmm F3 0F 11 /rip=2 cd=1 RELOC=R_X86_64_PC32@1 CLASS=sse2
-.INSTR addss xmm,xmm F3 0F 58 /r=1,2 CLASS=sse2
-.INSTR subss xmm,xmm F3 0F 5C /r=1,2 CLASS=sse2
-.INSTR mulss xmm,xmm F3 0F 59 /r=1,2 CLASS=sse2
-.INSTR divss xmm,xmm F3 0F 5E /r=1,2 CLASS=sse2
+.INSTR movss d:xmm, s:xmm    = F3 0F 10 modrm(d,s)
+.INSTR movss r:xmm, m:mem    = F3 REX? 0F 10 modrm(r,m)
+.INSTR movss m:mem, r:xmm    = F3 REX? 0F 11 modrm(r,m)
+.INSTR movss r:xmm, m:ripmem = F3 0F 10 modrm(r,m)@R_X86_64_PC32
+.INSTR movss m:ripmem, r:xmm = F3 0F 11 modrm(r,m)@R_X86_64_PC32
+.EACH op,n  addss,000  mulss,001  subss,100  divss,110
+.INSTR {op} d:xmm, s:xmm = F3 0F 01011{n} modrm(d,s)
+.END
 ; ucomiss has no mandatory prefix at all (UCOMISD's 66 picks the double form)
-.INSTR ucomiss xmm,xmm 0F 2E /r=1,2 CLASS=sse2
-.INSTR cvtss2sd xmm,xmm F3 0F 5A /r=1,2 CLASS=sse2
-.INSTR cvtsd2ss xmm,xmm F2 0F 5A /r=1,2 CLASS=sse2
-.INSTR cvtsi2ss xmm,reg64 F3 REX.W 0F 2A /r=1,2 CLASS=sse2
-.INSTR cvtsi2ss xmm,reg32 F3 REX? 0F 2A /r=1,2 CLASS=sse2
-.INSTR cvttss2si reg64,xmm F3 REX.W 0F 2C /r=1,2 CLASS=sse2
-.INSTR cvttss2si reg32,xmm F3 REX? 0F 2C /r=1,2 CLASS=sse2
+.INSTR ucomiss d:xmm, s:xmm     = 0F 2E modrm(d,s)
+.INSTR cvtss2sd d:xmm, s:xmm    = F3 0F 5A modrm(d,s)
+.INSTR cvtsd2ss d:xmm, s:xmm    = F2 0F 5A modrm(d,s)
+.INSTR cvtsi2ss d:xmm, s:reg64  = F3 REX.W 0F 2A modrm(d,s)
+.INSTR cvtsi2ss d:xmm, s:reg32  = F3 REX? 0F 2A modrm(d,s)
+.INSTR cvttss2si d:reg64, s:xmm = F3 REX.W 0F 2C modrm(d,s)
+.INSTR cvttss2si d:reg32, s:xmm = F3 REX? 0F 2C modrm(d,s)
+
+.CLASS x87
 
 ; ---- x87 (C `long double`, 80-bit extended) - AT&T/GNU mnemonics ----
 ; six.h's AFLD/AFSTP/AFILD/AFISTTP take the memory operand's size as `width`;
 ; here the size is part of the mnemonic, exactly as GNU as spells it.
-.INSTR flds  mem D9 /0 CLASS=x87
-.INSTR fldl  mem DD /0 CLASS=x87
-.INSTR fldt  mem DB /5 CLASS=x87
-.INSTR fstps mem D9 /3 CLASS=x87
-.INSTR fsts  mem D9 /2 CLASS=x87
-.INSTR fstpl mem DD /3 CLASS=x87
-.INSTR fstpt mem DB /7 CLASS=x87
-.INSTR fildl  mem DB /0 CLASS=x87
-.INSTR fildll mem DF /5 CLASS=x87
-.INSTR fistpl  mem DB /3 CLASS=x87
-.INSTR fistl   mem DB /2 CLASS=x87
-.INSTR fistpll mem DF /7 CLASS=x87
-.INSTR fisttpl  mem DB /1 CLASS=x87
-.INSTR fisttpll mem DD /1 CLASS=x87
-.INSTR fnstcw mem D9 /7 CLASS=x87
-.INSTR fstcw  mem 9B D9 /7 CLASS=x87
-.INSTR fldcw  mem D9 /5 CLASS=x87
-.INSTR stmxcsr mem 0F AE /3 CLASS=sse2
-.INSTR ldmxcsr mem 0F AE /2 CLASS=sse2
+.INSTR flds m:mem     = REX? D9 modrm(0,m)
+.INSTR fldl m:mem     = REX? DD modrm(0,m)
+.INSTR fldt m:mem     = REX? DB modrm(5,m)
+.INSTR fstps m:mem    = REX? D9 modrm(3,m)
+.INSTR fsts m:mem     = REX? D9 modrm(2,m)
+.INSTR fstpl m:mem    = REX? DD modrm(3,m)
+.INSTR fstpt m:mem    = REX? DB modrm(7,m)
+.INSTR fildl m:mem    = REX? DB modrm(0,m)
+.INSTR fildll m:mem   = REX? DF modrm(5,m)
+.INSTR fistpl m:mem   = REX? DB modrm(3,m)
+.INSTR fistl m:mem    = REX? DB modrm(2,m)
+.INSTR fistpll m:mem  = REX? DF modrm(7,m)
+.INSTR fisttpl m:mem  = REX? DB modrm(1,m)
+.INSTR fisttpll m:mem = REX? DD modrm(1,m)
+; the same on a global (rip-relative)
+.INSTR flds     m:ripmem = D9 modrm(0,m)@R_X86_64_PC32
+.INSTR fldl     m:ripmem = DD modrm(0,m)@R_X86_64_PC32
+.INSTR fldt     m:ripmem = DB modrm(5,m)@R_X86_64_PC32
+.INSTR fstps    m:ripmem = D9 modrm(3,m)@R_X86_64_PC32
+.INSTR fstpl    m:ripmem = DD modrm(3,m)@R_X86_64_PC32
+.INSTR fstpt    m:ripmem = DB modrm(7,m)@R_X86_64_PC32
+.INSTR fildl    m:ripmem = DB modrm(0,m)@R_X86_64_PC32
+.INSTR fildll   m:ripmem = DF modrm(5,m)@R_X86_64_PC32
+.INSTR fisttpl  m:ripmem = DB modrm(1,m)@R_X86_64_PC32
+.INSTR fisttpll m:ripmem = DD modrm(1,m)@R_X86_64_PC32
+.INSTR fnstcw m:mem   = REX? D9 modrm(7,m)
+.INSTR fstcw m:mem    = 9B REX? D9 modrm(7,m)
+.INSTR fldcw m:mem    = REX? D9 modrm(5,m)
+
+.CLASS sse2
+.INSTR stmxcsr m:mem = REX? 0F AE modrm(3,m)
+.INSTR ldmxcsr m:mem = REX? 0F AE modrm(2,m)
+
+.CLASS x87
+
 ; operand-less x87 instructions (only the ones GNU inline asm and musl's
 ; x86_64 .s files use; the compiler's own AFOP emits its two opcode bytes
 ; directly)
-.INSTR fabs "" D9 E1 CLASS=x87
-.INSTR fchs "" D9 E0 CLASS=x87
-.INSTR fsqrt "" D9 FA CLASS=x87
-.INSTR frndint "" D9 FC CLASS=x87
-.INSTR fprem "" D9 F8 CLASS=x87
-.INSTR fprem1 "" D9 F5 CLASS=x87
-.INSTR f2xm1 "" D9 F0 CLASS=x87
-.INSTR fld1 "" D9 E8 CLASS=x87
-.INSTR fldz "" D9 EE CLASS=x87
-.INSTR fxam "" D9 E5 CLASS=x87
-.INSTR fscale "" D9 FD CLASS=x87
-.INSTR fyl2x "" D9 F1 CLASS=x87
-.INSTR fpatan "" D9 F3 CLASS=x87
-.INSTR fsin "" D9 FE CLASS=x87
-.INSTR fcos "" D9 FF CLASS=x87
-.INSTR fnstsw ax DF E0 CLASS=x87
-.INSTR fnclex "" DB E2 CLASS=x87
-.INSTR fnstenv mem D9 /6 CLASS=x87
-.INSTR fldenv  mem D9 /4 CLASS=x87
-; x87 stack-register forms used by musl. The opcode embeds the stack index.
-.INSTR fld st0 D9 C0 CLASS=x87
-.INSTR fld st1 D9 C1 CLASS=x87
-.INSTR fld st2 D9 C2 CLASS=x87
-.INSTR fld st3 D9 C3 CLASS=x87
-.INSTR fld st4 D9 C4 CLASS=x87
-.INSTR fstp st0 DD D8 CLASS=x87
-.INSTR fstp st1 DD D9 CLASS=x87
-.INSTR fstp st2 DD DA CLASS=x87
-.INSTR fxch st0 D9 C8 CLASS=x87
-.INSTR fxch st1 D9 C9 CLASS=x87
-.INSTR fxch st2 D9 CA CLASS=x87
-.INSTR fucomip st0,st1 DF E9 CLASS=x87
-.INSTR fadd st0,st1 D8 C1 CLASS=x87
-.INSTR fadd st0,st2 D8 C2 CLASS=x87
-.INSTR fadd st0 D8 C0 CLASS=x87
-.INSTR fadd st1 D8 C1 CLASS=x87
-.INSTR fadd st2 D8 C2 CLASS=x87
-.INSTR fsub st1,st0 DC E8 CLASS=x87
-.INSTR fsub st0,st1 D8 E1 CLASS=x87
-.INSTR fsub st0,st2 D8 E2 CLASS=x87
-.INSTR fsub st0 D8 E0 CLASS=x87
-.INSTR fsub st1 D8 E1 CLASS=x87
-.INSTR fsub st2 D8 E2 CLASS=x87
-.INSTR fmul st0,st1 D8 C9 CLASS=x87
-.INSTR fmul st0,st2 D8 CA CLASS=x87
-.INSTR fmul st1,st0 DC C8 CLASS=x87
-.INSTR fmul st2,st0 DC C9 CLASS=x87
-.INSTR faddp "" DE C1 CLASS=x87
-.INSTR faddp st1,st0 DE C1 CLASS=x87
-.INSTR faddp st2,st0 DE C2 CLASS=x87
-.INSTR faddp st3,st0 DE C3 CLASS=x87
-.INSTR faddp st4,st0 DE C4 CLASS=x87
-.INSTR fmulp "" DE C9 CLASS=x87
-.INSTR fmulp st1,st0 DE C9 CLASS=x87
-.INSTR fmulp st2,st0 DE CA CLASS=x87
-.INSTR fsubp st4,st0 DE EC CLASS=x87
-.INSTR fsubrp "" DE E1 CLASS=x87
-.INSTR fsubrp st1,st0 DE E1 CLASS=x87
-.INSTR fsubrp st1 DE E1 CLASS=x87
-.INSTR fdiv st0,st1 D8 F1 CLASS=x87
-.INSTR fdiv st0 D8 F0 CLASS=x87
-.INSTR fdiv st1 D8 F1 CLASS=x87
-.INSTR fdiv st2 D8 F2 CLASS=x87
-; SSE pieces musl's x86_64 math inlines
-.INSTR sqrtsd xmm,xmm F2 0F 51 /r=1,2 CLASS=sse2
-.INSTR sqrtss xmm,xmm F3 0F 51 /r=1,2 CLASS=sse2
-.INSTR cvtsd2si reg64,xmm F2 REX.W 0F 2D /r=1,2 CLASS=sse2
-.INSTR cvtsd2si reg32,xmm F2 REX? 0F 2D /r=1,2 CLASS=sse2
-.INSTR cvtss2si reg64,xmm F3 REX.W 0F 2D /r=1,2 CLASS=sse2
-.INSTR cvtss2si reg32,xmm F3 REX? 0F 2D /r=1,2 CLASS=sse2
-.INSTR pcmpeqd xmm,xmm 66 0F 76 /r=1,2 CLASS=sse2
-.INSTR andps xmm,xmm 0F 54 /r=1,2 CLASS=sse2
-.INSTR psrlq xmm,imm8 66 0F 73 /2 ib CLASS=sse2
-.INSTR psrld xmm,imm8 66 0F 72 /2 ib CLASS=sse2
-.INSTR psllq xmm,imm8 66 0F 73 /6 ib CLASS=sse2
+.INSTR fabs          = D9 E1
+.INSTR fchs          = D9 E0
+.INSTR fsqrt         = D9 FA
+.INSTR frndint       = D9 FC
+.INSTR fprem         = D9 F8
+.INSTR fprem1        = D9 F5
+.INSTR f2xm1         = D9 F0
+.INSTR fld1          = D9 E8
+.INSTR fldz          = D9 EE
+.INSTR fxam          = D9 E5
+.INSTR fscale        = D9 FD
+.INSTR fyl2x         = D9 F1
+.INSTR fpatan        = D9 F3
+.INSTR fsin          = D9 FE
+.INSTR fcos          = D9 FF
+.INSTR fnstsw ax     = DF E0
+.INSTR fnclex        = DB E2
+.INSTR fnstenv m:mem = REX? D9 modrm(6,m)
+.INSTR fldenv m:mem  = REX? D9 modrm(4,m)
+; x87 stack-register forms. The opcode embeds the stack index. Operands and
+; fsub/fsubr, fdiv/fdivr are Intel's; AT&T source swaps the two of a pair
+; when the destination is st(i) (alef-as/encode.c, attx87).
+.INSTR fld  i:st         = D9 11000iii
+.INSTR fstp i:st         = DD 11011iii
+.INSTR fxch i:st         = D9 11001iii
+.INSTR fxch              = D9 C9
+.INSTR fucomip st0, i:st = DF 11101iii
+.INSTR fadd st0, i:st    = D8 11000iii
+.INSTR fadd i:st, st0    = DC 11000iii
+.INSTR fadd i:st         = D8 11000iii
+.INSTR faddp i:st, st0   = DE 11000iii
+.INSTR faddp i:st        = DE 11000iii
+.INSTR faddp             = DE C1
+.INSTR fmul st0, i:st    = D8 11001iii
+.INSTR fmul i:st, st0    = DC 11001iii
+.INSTR fmul i:st         = D8 11001iii
+.INSTR fmulp i:st, st0   = DE 11001iii
+.INSTR fmulp i:st        = DE 11001iii
+.INSTR fmulp             = DE C9
+.INSTR fsub st0, i:st    = D8 11100iii
+.INSTR fsub i:st, st0    = DC 11101iii
+.INSTR fsub i:st         = D8 11100iii
+.INSTR fsubp i:st, st0   = DE 11101iii
+.INSTR fsubp i:st        = DE 11101iii
+.INSTR fsubp             = DE E9
+.INSTR fsubr st0, i:st   = D8 11101iii
+.INSTR fsubr i:st, st0   = DC 11100iii
+.INSTR fsubr i:st        = D8 11101iii
+.INSTR fsubrp i:st, st0  = DE 11100iii
+.INSTR fsubrp i:st       = DE 11100iii
+.INSTR fsubrp            = DE E1
+.INSTR fdiv st0, i:st    = D8 11110iii
+.INSTR fdiv i:st, st0    = DC 11111iii
+.INSTR fdiv i:st         = D8 11110iii
+.INSTR fdivp i:st, st0   = DE 11111iii
+.INSTR fdivp i:st        = DE 11111iii
+.INSTR fdivp             = DE F9
+.INSTR fdivr st0, i:st   = D8 11111iii
+.INSTR fdivr i:st, st0   = DC 11110iii
+.INSTR fdivr i:st        = D8 11111iii
+.INSTR fdivrp i:st, st0  = DE 11110iii
+.INSTR fdivrp i:st       = DE 11110iii
+.INSTR fdivrp            = DE F1
 
+.CLASS sse2
+
+; SSE pieces musl's x86_64 math inlines
+.INSTR sqrtsd d:xmm, s:xmm     = F2 0F 51 modrm(d,s)
+.INSTR sqrtss d:xmm, s:xmm     = F3 0F 51 modrm(d,s)
+.INSTR cvtsd2si d:reg64, s:xmm = F2 REX.W 0F 2D modrm(d,s)
+.INSTR cvtsd2si d:reg32, s:xmm = F2 REX? 0F 2D modrm(d,s)
+.INSTR cvtss2si d:reg64, s:xmm = F3 REX.W 0F 2D modrm(d,s)
+.INSTR cvtss2si d:reg32, s:xmm = F3 REX? 0F 2D modrm(d,s)
+.INSTR pcmpeqd d:xmm, s:xmm    = 66 0F 76 modrm(d,s)
+.INSTR andps d:xmm, s:xmm      = 0F 54 modrm(d,s)
+.INSTR psrlq r:xmm, n:imm8     = 66 0F 73 modrm(2,r) n
+.INSTR psrld r:xmm, n:imm8     = 66 0F 72 modrm(2,r) n
+.INSTR psllq r:xmm, n:imm8     = 66 0F 73 modrm(6,r) n
+
+
+.CLASS base
 
 ; ---- string ops + REP prefix (musl x86_64 memcpy/memset/memmove .s) ----
-.INSTR rep "" F3 CLASS=base
-.INSTR repe "" F3 CLASS=base
-.INSTR repz "" F3 CLASS=base
-.INSTR repne "" F2 CLASS=base
-.INSTR repnz "" F2 CLASS=base
-.INSTR movsb "" A4 CLASS=base
-.INSTR movsq "" REX.W A5 CLASS=base
-.INSTR stosq "" REX.W AB CLASS=base
+.INSTR rep   = F3
+.INSTR repe  = F3
+.INSTR repz  = F3
+.INSTR repne = F2
+.INSTR repnz = F2
+.INSTR movsb = A4
+.INSTR movsq = REX.W A5
+.INSTR stosq = REX.W AB
 ; GAS aliases used by musl .s
-.INSTR jc  rel32 0F 82 cd CLASS=base
-.INSTR jz  rel32 0F 84 cd CLASS=base
-.INSTR jnz rel32 0F 85 cd CLASS=base
-.INSTR js  rel32 0F 88 cd CLASS=base
-.INSTR std "" FD CLASS=base
-.INSTR cld "" FC CLASS=base
-.INSTR test reg64,reg64 REX.W 85 /r=1,2 CLASS=base
-.INSTR test reg32,reg32 REX? 85 /r=1,2 CLASS=base
-.INSTR test reg64,imm32 REX.W F7 /0 id CLASS=base
-.INSTR test reg32,imm32 REX? F7 /0 id CLASS=base
-.INSTR test reg8,imm8 REX? F6 /0 ib CLASS=base
-.INSTR fldln2 "" D9 ED CLASS=x87
-.INSTR fldlg2 "" D9 EC CLASS=x87
-.INSTR fldl2e "" D9 EA CLASS=x87
-.INSTR fldl2t "" D9 E9 CLASS=x87
-.INSTR shr reg64,imm8 REX.W C1 /5 ib CLASS=base
-.INSTR shr reg32,imm8 REX? C1 /5 ib CLASS=base
-.INSTR shl reg64,imm8 REX.W C1 /4 ib CLASS=base
-.INSTR shl reg32,imm8 REX? C1 /4 ib CLASS=base
+.EACH op,n  jc,82  jz,84  jnz,85  js,88
+.INSTR {op} e:rel32 = 0F {n} e
+.END
+.INSTR std                   = FD
+.INSTR cld                   = FC
+.INSTR test d:reg64, s:reg64 = REX.W 85 modrm(d,s)
+.INSTR test d:reg32, s:reg32 = REX? 85 modrm(d,s)
+.INSTR test r:reg64, n:simm32 = REX.W F7 modrm(0,r) n
+.INSTR test r:reg32, n:imm32 = REX? F7 modrm(0,r) n
+.INSTR test r:reg8, n:imm8   = REX? F6 modrm(0,r) n
+
+.CLASS x87
+.INSTR fldln2 = D9 ED
+.INSTR fldlg2 = D9 EC
+.INSTR fldl2e = D9 EA
+.INSTR fldl2t = D9 E9
+
+.CLASS base
+.INSTR shr  r:reg64, n:imm8 = REX.W C1 modrm(5,r) n
+.INSTR shr  r:reg32, n:imm8 = REX? C1 modrm(5,r) n
+.INSTR shl  r:reg64, n:imm8 = REX.W C1 modrm(4,r) n
+.INSTR shl  r:reg32, n:imm8 = REX? C1 modrm(4,r) n
+.INSTR sar  r:reg64, n:imm8 = REX.W C1 modrm(7,r) n
+.INSTR sar  r:reg32, n:imm8 = REX? C1 modrm(7,r) n
 ; ADC r/m,r (11): reg field is the SOURCE (Intel operand 2), like add/sub.
-; Was /r=1,2: musl longjmp's `adc %esi,%eax` became `adc %eax,%esi`,
+; Was the other way round: musl longjmp's `adc %esi,%eax` became `adc %eax,%esi`,
 ; so setjmp always returned 0 after longjmp.
-.INSTR adc reg64,reg64 REX.W 11 /r=2,1 CLASS=base
-.INSTR adc reg32,reg32 REX? 11 /r=2,1 CLASS=base
-.INSTR fyl2xp1 "" D9 F9 CLASS=x87
+.INSTR adc  d:reg64, s:reg64 = REX.W 11 modrm(s,d)
+.INSTR adc  d:reg32, s:reg32 = REX? 11 modrm(s,d)
+
+.CLASS x87
+.INSTR fyl2xp1 = D9 F9

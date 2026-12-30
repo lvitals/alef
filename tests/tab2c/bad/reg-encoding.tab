@@ -1,0 +1,5 @@
+; expect: 4: error: register encoding 'xyz' is not a number
+.ARCH t
+.INCLUDE ../base.tab
+.REG d R8 xyz 1
+.INSTR nop = 00

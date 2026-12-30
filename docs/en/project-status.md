@@ -133,5 +133,4 @@ when work begins.
   compilers it recognises; supporting it would require `alefc` to pretend to
   be `gcc`);
 - AddressSanitizer, ThreadSanitizer, MemorySanitizer for *user* programs
-  (other runtimes with shadow memory; refused with a clear message);
-- hosted CI: validation is local (`make test`), by decision.
+  (other runtimes with shadow memory; refused with a clear message).

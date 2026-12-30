@@ -62,7 +62,53 @@ typedef struct {
 	const char	*name;		/* real ELF constant name, e.g. "R_X86_64_PC32" */
 	int		size;		/* bytes patched at link time */
 	int		pcrel;		/* 1: value relative to end of patched field. 0: absolute */
+	/* next=<from>:<to>: the instruction right after the one with this
+	 * relocation, on the same symbol, has <to> instead of <from>: the low
+	 * half of a PC-relative address (RISC-V). NULL: none */
+	const char	*nextfrom;
+	const char	*nextto;
 } TabReloc;
+
+/* ---- operand roles (.ROLE): which operands a record takes ---- */
+
+enum {
+	ROLE_FIXED,	/* no role: the operand as the record spells it */
+	ROLE_REG,	/* a register of the classes cls (encodings in mask) */
+	ROLE_MEM,	/* (base[+index][+disp]) */
+	ROLE_REGOFF,	/* base+disp, the address itself, no parentheses */
+	ROLE_ABS,	/* (nn): the memory at an address */
+	ROLE_PORT,	/* (n): an I/O port, 0-255 */
+	ROLE_IMM,	/* a number */
+	ROLE_COUNT,	/* a number from 0 to 2^bits - 1: a bit, a shift count */
+	ROLE_REL,	/* a target relative to the instruction */
+	ROLE_SIZED	/* any memory form of a given size */
+};
+
+typedef struct {
+	int		kind;
+	/* ROLE_REG: a register of class cls[i] whose encoding has its bit
+	 * in mask[i]; cls[0] NULL: any register */
+	const char	*cls[2];
+	unsigned	mask[2];
+	/* ROLE_REG: the register's width (0: any); ROLE_IMM, ROLE_COUNT: the value's;
+	 * ROLE_REL: the signed distance's; ROLE_MEM: the signed displacement's
+	 * (0: any); ROLE_SIZED: the memory's (0: any) */
+	int		bits;
+	/* ROLE_IMM: a symbol's address too (the width not checked: it is the
+	 * address's) */
+	int		label;
+	/* ROLE_IMM of a fields-style table: from 0 up, never negative */
+	int		nosign;
+	/* ROLE_IMM: the CPU extends the sign, so 2^(bits-1) and up are out */
+	int		sign;
+	/* ROLE_MEM, ROLE_REGOFF: the register names */
+	const char	*base, *index;
+} IsaRole;
+
+typedef struct {
+	const char	*name;
+	IsaRole		role;
+} TabRole;
 
 /* ---- instruction classes (.CLASS / CLASS=) ---- */
 
@@ -90,6 +136,19 @@ typedef struct {
 	const char	*shortform;
 } TabRelax;
 
+/*
+ * ---- far branches (.FAR branch opposite jump [reg]) ----
+ * A branch to a label out of its reach is assembled as the opposite one
+ * over a jump: `beq a,b,x` as `bne a,b,.+8; jal zero,x`. reg is the jump's
+ * operand before the target, NULL: none.
+ */
+typedef struct {
+	const char	*branch;
+	const char	*opposite;
+	const char	*jump;
+	const char	*reg;
+} TabFar;
+
 /* One architecture's processors alone: build/isa/cpus.h, for the driver */
 typedef struct {
 	const char	*arch;
@@ -104,28 +163,28 @@ typedef enum {
 	TOK_REXW,		/* force REX.W                          (no operand) */
 	TOK_REXOPT,		/* REX only if required                 (no operand) */
 	TOK_PLUSR,		/* fold operand's reg# into prior opcode u.plusr */
-	TOK_MODRM_REG,		/* /r=N,M                                u.modrm */
-	TOK_MODRM_DIGIT,	/* /0../7[:M]                            u.modrmdigit */
-	TOK_IMM,		/* ib/iw/id/iq[=N]                       u.imm */
-	TOK_REL,		/* cb/cd[=N]                             u.rel */
+	TOK_MODRM_REG,		/* modrm(r,m)                            u.modrm */
+	TOK_MODRM_DIGIT,	/* modrm(0-7,m)                          u.modrmdigit */
+	TOK_IMM,		/* n, n.w: an operand's bytes             u.imm */
+	TOK_REL,		/* e: a rel8/rel32 operand               u.rel */
 	/*
-	 * /rip=N - ModRM byte with reg field = operand N's encoding and a
+	 * modrm(r,m), m a ripmem or rel32 - ModRM byte with reg field = operand N's encoding and a
 	 * FIXED rm field (mod=00, rm=101: x86-64's own RIP-relative
 	 * addressing form - real Intel encoding). Distinct from
 	 * TOK_MODRM_REG because there is no second real operand to look
 	 * up for the rm side; the displacement that follows is an
-	 * ordinary TOK_REL (`cd`) token in the same record, mechanically
+	 * ordinary TOK_REL token in the same record, mechanically
 	 * identical to a jump/call's own rel32 - see the table-format contract's
 	 * own note on this token, added to close the ALEAPC gap
 	 * the table-driven toolchain's implementation found.
 	 */
-	TOK_MODRM_RIP,		/* /rip=N                                u.modrmrip */
+	TOK_MODRM_RIP,		/*                                       u.modrmrip */
 	/* Byte-register form: emit REX if extension bits require it, or a
 	 * byte register numbered 4..7 needs SPL/BPL/SIL/DIL rather than
 	 * AH/CH/DH/BH. Unlike TOK_REXOPT, this can require a neutral 0x40. */
 	TOK_REX8,		/* (no operand) */
 	/*
-	 * /f=N:W@S - fold operand N's low W bits into the PREVIOUS
+	 * 01dddsss - fold operand N's low W bits into the PREVIOUS
 	 * literal byte, at bit offset S from that byte's own LSB. Added
 	 * for Z80 (a real, evidence-driven gap: Z80 has no ModRM
 	 * equivalent at all - most opcodes instead embed one or two 3-bit
@@ -144,7 +203,7 @@ typedef enum {
 	 * the table-format contract's own note on why a second, register-only
 	 * token kind would be pure duplication.
 	 */
-	TOK_BITFIELD		/* /f=N:W@S                             u.bitfield */
+	TOK_BITFIELD		/*                                       u.bitfield */
 } TabEncTokKind;
 
 typedef struct {
@@ -156,16 +215,22 @@ typedef struct {
 		struct { int digit; int rm_operand; }		modrmdigit;
 		struct { int operand; int size; }		imm;        /* size: 1/2/4/8 */
 		struct { int operand; int size; }		rel;        /* size: 1/4 */
-		struct { int reg_operand; }			modrmrip;
+		struct { int reg_operand, digit; }		modrmrip;	/* reg_operand 0: the digit */
 		struct { int operand; int width; int shift; }	bitfield;
 	} u;
 } TabEncTok;
 
 /* ---- "fields" encoding style (RISC-V and other fixed-width ISAs) ---- */
 
+enum { TAB_MAXPARTS = 4 };
+
 typedef struct {
 	const char	*name;		/* field name, e.g. "opcode", "funct3", "rd" */
 	int		width;		/* bits */
+	/* the bits of the value it holds, from its top down: `imm[12|10:5]`
+	 * is {12,12}, {10,5}; `rd:5` is {4,0} */
+	int		nparts;
+	struct { unsigned char hi, lo; } part[TAB_MAXPARTS];
 } TabFieldDef;
 
 typedef struct {
@@ -176,9 +241,9 @@ typedef struct {
 } TabFormat;
 
 typedef struct {
-	const char	*field;		/* which field of the record's FORMAT this sets */
+	int		field;		/* which field of the record's format this sets: its index */
 	int		is_operand;	/* 1: value comes from ARGS[operand]. 0: literal */
-	unsigned	literal;	/* value when is_operand==0 */
+	unsigned	literal;	/* the field's bits when is_operand==0 */
 	int		operand;	/* 1-based ARGS index when is_operand==1 */
 } TabFieldVal;
 
@@ -239,6 +304,12 @@ typedef struct {
 	int			ncpus;
 	const TabRelax		*relax;		/* 1 inert entry + nrelax==0 for a table without .RELAX */
 	int			nrelax;
+	const TabReloc		*relocs;
+	int			nrelocs;
+	const TabRole		*roles;		/* .ROLE */
+	int			nroles;
+	const TabFar		*far;		/* 1 inert entry + nfar==0 for a table without .FAR */
+	int			nfar;
 } TabArchitecture;
 
 #endif /* ALEF_TAB_RUNTIME_H */

@@ -1,0 +1,4 @@
+; expect: 4: error: 'modrm(,m)': no operand is called ''
+.ARCH t
+.INCLUDE ../base.tab
+.INSTR ld a, m:mem = 8A modrm(,m)

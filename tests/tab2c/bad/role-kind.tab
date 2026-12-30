@@ -1,0 +1,5 @@
+; expect: 4: error: .ROLE 'x': unknown kind 'number'
+.ARCH t
+.INCLUDE ../base.tab
+.ROLE x number bits=8
+.INSTR nop = 00

@@ -1,0 +1,4 @@
+; expect: 4: error: instruction 'bit imm8,r8': a 3-bit field for 'imm8'
+.ARCH t
+.INCLUDE ../base.tab
+.INSTR bit b:imm8, r:r8 = CB 01bbbrrr

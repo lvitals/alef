@@ -1,0 +1,4 @@
+; expect: 4: error: class 'bsae' is not declared with .CLASS
+.ARCH t
+.INCLUDE ../base.tab
+.INSTR nop = 00 CLASS=bsae

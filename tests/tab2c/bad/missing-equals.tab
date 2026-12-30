@@ -1,0 +1,4 @@
+; expect: 4: error: .INSTR without ' = '
+.ARCH t
+.INCLUDE ../base.tab
+.INSTR ret C9

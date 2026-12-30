@@ -1,0 +1,5 @@
+; expect: 4: error: role 'r8' declared twice
+.ARCH t
+.INCLUDE ../base.tab
+.ROLE r8 reg
+.INSTR nop = 00

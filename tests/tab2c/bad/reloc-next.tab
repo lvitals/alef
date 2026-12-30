@@ -1,0 +1,5 @@
+; expect: 4: error: .RELOC 'R_A': 'R_B' is not declared
+.ARCH t
+.INCLUDE ../base.tab
+.RELOC R_A size=4 pcrel=1 next=R_B:R_C
+.INSTR nop = 00

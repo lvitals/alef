@@ -1,0 +1,13 @@
+# a number the instruction does not hold is refused, not cut
+mov al,256
+mov al,-129
+mov al,0x12345
+mov ax,0x12345
+cmp cx,65536
+# ah, ch exist only without the REX prefix r8-r15 need
+mov ah,[r9+16]
+mov [r12],ch
+# the CPU would extend its sign: another number
+add rax,2147483648
+and rax,4294967295
+cmp r9,4294967295

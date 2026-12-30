@@ -1,0 +1,4 @@
+; expect: 4: error: instruction 'add imm8': operand 1 ('imm8') is never encoded
+.ARCH t
+.INCLUDE ../base.tab
+.INSTR add n:imm8 = C6

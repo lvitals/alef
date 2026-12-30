@@ -1,0 +1,4 @@
+; expect: 4: error: instruction 'add rge8': 'rge8' is no operand role
+.ARCH t
+.INCLUDE ../base.tab
+.INSTR add r:rge8 = 10000rrr

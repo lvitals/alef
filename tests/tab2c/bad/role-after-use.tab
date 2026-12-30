@@ -1,0 +1,4 @@
+; expect: 4: error: instruction 'ld r9': 'r9' is no operand role
+.ARCH t
+.INCLUDE ../base.tab
+.INSTR ld r:r9 = 01000rrr

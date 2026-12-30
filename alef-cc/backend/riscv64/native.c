@@ -34,11 +34,10 @@ static const IsaTarget *curisa;
  * base) stores a0 to [s0+16].
  */
 
-enum { Textcap = 256*1024 };
-static char textbuf[Textcap];
-static long textlen;
-static char databuf[Textcap];
-static long datalen;
+static char *textbuf;
+static long textlen, textcap;
+static char *databuf;
+static long datalen, datacap;
 static long nextlabel;
 static int hasmain;
 static char *argregs[8] = { "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7" };
@@ -62,7 +61,9 @@ static void pop(char *reg) { emit("\tld %s,sp,0\n\taddi sp,sp,8\n", reg); }
 static void
 loadaddr(char *rd, char *name)
 {
-	emit(curopts->pic ? "\tauipc %s,%s\n" : "\tlui %s,%s\n", rd, name);
+	/* bare metal: RAM may sit above 2 GiB, which lui, sign-extended,
+	 * cannot name */
+	emit(curopts->pic || curtarget->caps.freestanding ? "\tauipc %s,%s\n" : "\tlui %s,%s\n", rd, name);
 	emit("\taddi %s,%s,%s\n", rd, rd, name);
 }
 
@@ -94,10 +95,54 @@ selfrelocate(void)
 	label(done);
 }
 
+static void loadconstinto(char *reg, vlong v);
+
+/* An instruction's displacement is 12 bits, signed; a frame larger than
+ * 2 KiB has offsets beyond it, which go through t6 (used for nothing
+ * else). */
+static int
+near12(long v)
+{
+	return v >= -2048 && v <= 2047;
+}
+
+/* rd = rs + v */
+static void
+addimm(char *rd, char *rs, long v)
+{
+	if(near12(v)) {
+		emit("\taddi %s,%s,%ld\n", rd, rs, v);
+		return;
+	}
+	loadconstinto("t6", v);
+	emit("\tadd %s,%s,t6\n", rd, rs);
+}
+
+/* the base and displacement to write for [base+*off] */
+static char*
+nearbase(char *base, long *off)
+{
+	if(near12(*off))
+		return base;
+	loadconstinto("t6", *off);
+	emit("\tadd t6,t6,%s\n", base);
+	*off = 0;
+	return "t6";
+}
+
+/* the doubleword reg to [base+off] */
+static void
+storereg(char *base, char *reg, long off)
+{
+	base = nearbase(base, &off);
+	emit("\tsd %s,%s,%ld\n", base, reg, off);
+}
+
 /* Width-correct load from [basereg+off] into a0. */
 static void
 loadmem(char *basereg, long off, int size, int isunsigned)
 {
+	basereg = nearbase(basereg, &off);
 	switch(size) {
 	case 1:
 		emit(isunsigned ? "\tlbu a0,%s,%ld\n" : "\tlb a0,%s,%ld\n", basereg, off);
@@ -118,6 +163,7 @@ loadmem(char *basereg, long off, int size, int isunsigned)
 static void
 storemem(char *basereg, long off, int size)
 {
+	basereg = nearbase(basereg, &off);
 	switch(size) {
 	case 1:
 		emit("\tsb %s,a0,%ld\n", basereg, off);
@@ -251,32 +297,46 @@ loadconst(vlong v)
 	}
 }
 
+/* append to *buf, growing it: a unit's text has no fixed limit */
+static void
+append(char **buf, long *len, long *cap, char *fmt, va_list ap)
+{
+	va_list again;
+	long n;
+
+	va_copy(again, ap);
+	n = vsnprintf(*buf != nil ? *buf + *len : nil, *cap - *len, fmt, ap);
+	if(n >= 0 && *len + n >= *cap) {
+		*cap = (*len + n + 1) * 2;
+		*buf = realloc(*buf, *cap);
+		if(*buf == nil)
+			fatal("RV64 backend: out of memory");
+		n = vsnprintf(*buf + *len, *cap - *len, fmt, again);
+	}
+	va_end(again);
+	if(n < 0)
+		fatal("RV64 backend: cannot format assembly");
+	*len += n;
+}
+
 static void
 emit(char *fmt, ...)
 {
 	va_list ap;
-	int n;
 
 	va_start(ap, fmt);
-	n = vsnprintf(textbuf + textlen, Textcap - textlen, fmt, ap);
+	append(&textbuf, &textlen, &textcap, fmt, ap);
 	va_end(ap);
-	if(n < 0 || textlen + n >= Textcap)
-		fatal("RV64 backend: assembly buffer is full");
-	textlen += n;
 }
 
 static void
 emitdata(char *fmt, ...)
 {
 	va_list ap;
-	int n;
 
 	va_start(ap, fmt);
-	n = vsnprintf(databuf + datalen, Textcap - datalen, fmt, ap);
+	append(&databuf, &datalen, &datacap, fmt, ap);
 	va_end(ap);
-	if(n < 0 || datalen + n >= Textcap)
-		fatal("RV64 backend: data buffer is full");
-	datalen += n;
 }
 
 /* Every entry point first: the unit's target and options. */
@@ -311,8 +371,10 @@ riscv64_print(const CompilationContext *c, const IrModule *unit, char *path)
 	 * object that defines main begins with a jump to it. */
 	if(curtarget->caps.freestanding && hasmain)
 		fputs("\tjal zero,main\n", f);
-	fwrite(textbuf, 1, textlen, f);
-	fwrite(databuf, 1, datalen, f);
+	if(textlen > 0)
+		fwrite(textbuf, 1, textlen, f);
+	if(datalen > 0)
+		fwrite(databuf, 1, datalen, f);
 	if(fclose(f) != 0) fatal("RV64 backend: error writing '%s'", path);
 	target_asm_name_cache_clear(curisa);
 	curisa = nil;
@@ -408,7 +470,7 @@ rvld(RvSel *s, int t)
 		if(d->op == IR_CONST)
 			loadconst((vlong)d->imm);
 		else
-			emit("\taddi a0,s0,%ld\n", s->soff[d->slot]);
+			addimm("a0", "s0", s->soff[d->slot]);
 		return;
 	}
 	loadmem("s0", s->toff[t], rvsize(s->f->temps[t]), 1);
@@ -524,7 +586,7 @@ rvaddr(RvSel *s, const IrInst *i)
 		loadconstinto("t0", rvownersoff[i->slot]);
 		emit("\tadd a0,a0,t0\n");
 	} else if(i->slot != IR_NONE)
-		emit("\taddi a0,s0,%ld\n", s->soff[i->slot]);
+		addimm("a0", "s0", s->soff[i->slot]);
 	else
 		loadaddr("a0", i->callee != nil ? rvfuncname(i->callee) : rvglobalname(i->global));
 	rvst(s, i->dst);
@@ -660,11 +722,11 @@ rvcall(RvSel *s, const IrInst *i)
 	}
 	bytes = i->nargs > 8 ? (long)(i->nargs - 8) * 8 : 0;
 	bytes = (bytes + 15) & ~15L;
-	if(bytes) emit("\taddi sp,sp,-%ld\n", bytes);
+	if(bytes) addimm("sp", "sp", -bytes);
 	for(k = i->nargs - 1; k >= 8; k--) {
 		rvld(s, i->args[k]);
 		rvabiext(s->f->temps[i->args[k]], (i->argsigned & ((uint64_t)1 << k)) ? IR_SIGNED : IR_UNSIGNED);
-		emit("\tsd sp,a0,%d\n", (k - 8) * 8);
+		storereg("sp", "a0", (k - 8) * 8);
 	}
 	if(i->callee == nil) { rvld(s, i->a); emit("\taddi t2,a0,0\n"); }
 	for(k = (i->nargs < 8 ? i->nargs : 8) - 1; k >= 0; k--) {
@@ -676,7 +738,7 @@ rvcall(RvSel *s, const IrInst *i)
 		emit("\tjal ra,%s\n", rvfuncname(i->callee));
 	else
 		emit("\tjalr ra,t2,0\n");
-	if(bytes) emit("\taddi sp,sp,%ld\n", bytes);
+	if(bytes) addimm("sp", "sp", bytes);
 	if(i->dst != IR_NONE) rvst(s, i->dst);
 }
 
@@ -742,11 +804,11 @@ riscv64_irfunc(const CompilationContext *c, const IrFunction *f)
 	emit(".text\n"); if(f->linkage!=IR_LOCAL) emit(".globl %s\n",name); emit("%s:\n",name);
 	if(curtarget->caps.freestanding && curopts->stackset && s.ismain) setstackpointer((vlong)curopts->stacktop);
 	if(!curtarget->caps.freestanding && curopts->pie && s.ismain) selfrelocate();
-	emit("\taddi sp,sp,-%ld\n\tsd sp,ra,0\n\tsd sp,s0,8\n\taddi s0,sp,0\n",s.framesize);
-	if(f->variadic) for(k=0;k<8;k++) emit("\tsd s0,%s,%ld\n",argregs[k],s.regsave+8*k);
+	addimm("sp","sp",-s.framesize); emit("\tsd sp,ra,0\n\tsd sp,s0,8\n\taddi s0,sp,0\n");
+	if(f->variadic) for(k=0;k<8;k++) storereg("s0",argregs[k],s.regsave+8*k);
 	for(k=0;k<f->nparams;k++) {
-		if(k<8) emit("\tsd s0,%s,%ld\n",argregs[k],s.toff[f->params[k]]);
-		else { emit("\tld a0,s0,%ld\n",s.framesize+8*(k-8)); rvst(&s,f->params[k]); }
+		if(k<8) storereg("s0",argregs[k],s.toff[f->params[k]]);
+		else { loadmem("s0",s.framesize+8*(k-8),8,1); rvst(&s,f->params[k]); }
 	}
 	for(b=f->blocks;b!=nil;b=b->next) { label(s.blabel[b->id]); for(i=b->first;i!=nil;i=i->next) if(i->dst<0 || s.remat[i->dst]!=i) switch(i->op) {
 	case IR_CONST:
@@ -783,14 +845,14 @@ riscv64_irfunc(const CompilationContext *c, const IrFunction *f)
 	case IR_CALL: rvcall(&s,i); break;
 	case IR_RETURN: if(i->a!=IR_NONE){rvld(&s,i->a);rvabiext(f->ret,f->retsign);} else if(s.ismain) loadconstinto("a0",0); jump("jal zero,",s.epilogue); break;
 	case IR_COPY: rvld(&s,i->a); emit("\taddi t2,a0,0\n"); rvld(&s,i->b); emit("\taddi a1,a0,0\n\taddi a0,t2,0\n"); rvcopyregs(i->agg->size); break;
-	case IR_VASTART: rvld(&s,i->a); loadconstinto("t0",f->nparams<8?f->nparams*8:64); emit("\tsw a0,t0,0\n\taddi t0,zero,64\n\tsw a0,t0,4\n\taddi t0,s0,%ld\n\tsd a0,t0,8\n\taddi t0,s0,%ld\n\tsd a0,t0,16\n",s.framesize,s.regsave); break;
+	case IR_VASTART: rvld(&s,i->a); loadconstinto("t0",f->nparams<8?f->nparams*8:64); emit("\tsw a0,t0,0\n\taddi t0,zero,64\n\tsw a0,t0,4\n"); addimm("t0","s0",s.framesize); emit("\tsd a0,t0,8\n"); addimm("t0","s0",s.regsave); emit("\tsd a0,t0,16\n"); break;
 	case IR_VAARG: rvvaarg(&s,i); break;
 	case IR_VACOPY: rvld(&s,i->b); emit("\taddi a1,a0,0\n"); rvld(&s,i->a); emit("\tld t0,a1,0\n\tsd a0,t0,0\n\tld t0,a1,8\n\tsd a0,t0,8\n\tld t0,a1,16\n\tsd a0,t0,16\n"); break;
 	case IR_VAEND: break;
 	case IR_ALLOCA: rvld(&s,i->a); emit("\taddi a0,a0,15\n\tandi a0,a0,-16\n\tsub sp,sp,a0\n\taddi a0,sp,0\n"); rvst(&s,i->dst); break;
 	default: fatal("RV64 backend: IR %s is not selected",ir_op_name(i->op));
 	} }
-	label(s.epilogue); if(s.ismain){ if(curtarget->caps.freestanding) emithalt(); else emit("\taddi a7,zero,93\n\tecall\n"); } else emit("\tld ra,s0,0\n\taddi sp,s0,0\n\tld s0,sp,8\n\taddi sp,sp,%ld\n\tjalr zero,ra,0\n",s.framesize);
+	label(s.epilogue); if(s.ismain){ if(curtarget->caps.freestanding) emithalt(); else emit("\taddi a7,zero,93\n\tecall\n"); } else { emit("\tld ra,s0,0\n\taddi sp,s0,0\n\tld s0,sp,8\n"); addimm("sp","sp",s.framesize); emit("\tjalr zero,ra,0\n"); }
 	free(s.toff);free(s.blabel);free(s.remat);
 	if(f->frameof == nil) {
 		/* kept for this function's par arms */
@@ -808,5 +870,6 @@ const Backend riscv64_backend = {
 	riscv64_irglobal,
 	nil,
 	riscv64_print,
-	nil	/* no file-scope asm yet */
+	nil,	/* no file-scope asm yet */
+	0	/* inlines */
 };

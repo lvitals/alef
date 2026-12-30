@@ -43,6 +43,8 @@ it is meant to be read, end to end, by a student in an afternoon
 | `alef-cc/middle/ir.c` | Constructors (`ir_function_new`, `ir_emit`, `ir_load`, …), the textual dump (`ir_dump`). |
 | `alef-cc/middle/lower.c` | **Lowering**: the only code that reads the AST and writes IR. |
 | `alef-cc/middle/verify.c` | The **verifier**: checks that every function is well formed before a back-end sees it. |
+| `alef-cc/middle/inline.c` | Inlining of small functions of the unit (amd64 only). |
+| `alef-cc/middle/opt.c` | The IR optimiser: folding, common subexpressions, private slots, dead code (amd64 only). |
 | `alef-cc/backend/backend.h` | What a back-end must implement (`irfunc`, `irglobal`, `finish`, `print`). |
 | `target/compilation_context.h` | The `CompilationContext` passed to every stage (target, data model, options). |
 
@@ -314,6 +316,39 @@ On RISC-V, rematerialisation alone reduced the `.text` of the 143 native test
 programs from 137,283 to 105,923 bytes (−22.8%). The commands that produce
 these numbers are part of the build: `make measure-code-size` and
 `make measure-speed`.
+
+The amd64 back-end then gained five more steps, in this order in the
+pipeline:
+
+1. **Inlining** (`ir_inline()`). A direct call of a small `static` function
+   already seen in the unit is replaced by its body. Variadic functions,
+   recursion, inline assembly, `alloca`, `setjmp` and aggregates passed by
+   value are left as calls.
+2. **IR optimisation** (`ir_optimize()`). Constants are folded; a pure
+   expression computed twice *in one block* is computed once; a slot whose
+   address never escapes is replaced by the value last stored in it; what
+   nothing reads is removed. Loads of any other memory stay, because the IR
+   does not say which are `volatile`.
+3. **Immediates.** A constant that fits a sign-extended 32-bit field is
+   encoded in the instruction.
+4. **Indexed addresses.** `base + index*scale + displacement` becomes the
+   memory operand.
+5. **Peephole** (`peep.c`). Copies, reloads of a frame word still in a
+   register, and dead moves are removed from the instruction chain.
+
+`make measure-speed` runs the programs in `tests/bench/` and checks what they
+print. User CPU time, same machine:
+
+| Program | before these steps | after |
+|---|---|---|
+| `bench` | 0.313 s | 0.151 s |
+| `fib` | 0.169 s | 0.102 s |
+| `hash` | 0.119 s | 0.035 s |
+| `matmul` | 0.094 s | 0.021 s |
+| `nbody` | 0.138 s | 0.053 s |
+| `primes` | 0.079 s | 0.026 s |
+| `sort` | 0.156 s | 0.053 s |
+| `tree` | 0.135 s | 0.102 s |
 
 Two amd64 techniques are worth studying in the source because they are
 textbook material implemented in a few hundred lines:

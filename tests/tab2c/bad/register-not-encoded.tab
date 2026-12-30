@@ -1,0 +1,4 @@
+; expect: 4: error: instruction 'ld r8,imm8': operand 1 ('r8') is never encoded
+.ARCH t
+.INCLUDE ../base.tab
+.INSTR ld r:r8, n:imm8 = 06 n

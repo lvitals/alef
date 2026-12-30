@@ -94,7 +94,7 @@ enum
 	Dnone,
 	Dreg,
 	Dconst,
-	Dmem,	/* [RBP+ival] - ival may be negative (locals) */
+	Dmem,	/* [reg+index*scale+ival] - ival may be negative (locals) */
 	Dabs,	/* [ival] - no base register at all (a global's own absolute address) */
 	Dlabel,	/* ival is a label id (see ALABEL/six_encode()'s two-pass note) */
 };
@@ -106,6 +106,8 @@ struct Adres
 	char	reg;	/* Dreg: one of Rax.. above. Dmem: base register (always Rbp today) */
 	long	ival;	/* Dconst: the immediate. Dmem: the displacement. Dabs: the absolute address */
 	char	*sym;	/* non-nil on Dconst/Dabs: real value isn't known till link time - see above */
+	char	index;	/* Dmem with a scale: the index register (never Rsp) */
+	char	scale;	/* Dmem: 1, 2, 4, 8, or 0 for no index */
 	char	got;	/* Dconst+sym under six_pic: load sym's address from its GOT entry */
 };
 
@@ -161,9 +163,11 @@ enum
 	AMOVZXW,	/* dst = zero-extend(src's low 16 bits) - both Dreg */
 	AMOVSXB,	/* dst = sign-extend(src's low 8 bits) - both Dreg */
 	AMOVSXW,	/* dst = sign-extend(src's low 16 bits) - both Dreg */
-	AADD,		/* dst = dst + src (src: Dreg only, for now) */
-	ASUB,		/* dst = dst - src (src: Dreg only, for now) */
-	AIMUL,		/* dst = dst * src (src: Dreg only; both operands Dreg) */
+	/* AADD, ASUB, AIMUL, AAND, AOR, AXOR and ACMP also take a Dconst
+	 * source at widths 4 and 8: a sign-extended imm32 */
+	AADD,		/* dst = dst + src */
+	ASUB,		/* dst = dst - src */
+	AIMUL,		/* dst = dst * src */
 	/* dst = dst & / | / ^ src (src: Dreg only) - the selector's own
 	 * OLAND/OLOR/OXOR. Same reg-reg opcode shape as AADD/ASUB (Intel's
 	 * own 0x20-0x39 arithmetic/logical opcode block is one uniform
@@ -227,7 +231,7 @@ enum
 	 * check type.c's condchk() already uses for OLT/OGT's own OLO/OHI
 	 * rewrite.
 	 */
-	ASHL,		/* dst = dst << CL (dst: Dreg) */
+	ASHL,		/* dst = dst << CL (dst: Dreg), or << src when src is a Dconst */
 	ASHR,		/* dst = dst >> CL, logical/unsigned */
 	ASAR,		/* dst = dst >> CL, arithmetic/signed */
 	ASUBI,		/* dst = dst - src.ival (dst: Dreg, e.g. Rsp; src: Dconst) - stack frame setup only */
@@ -256,7 +260,7 @@ enum
 	 * dst.ival=that id). Conditional jumps test the flags ACMP set -
 	 * signed comparisons throughout (matching Alef's own `int`).
 	 */
-	ACMP,		/* compare dst,src (both Dreg) - sets flags, changes neither operand */
+	ACMP,		/* compare dst,src (dst: Dreg) - sets flags, changes neither operand */
 	AJMP,		/* unconditional jump to dst (Dlabel) */
 	AJMPR,		/* indirect jump through dst (Dreg) - JMP r/m64 (0xFF /4) */
 	ACALL,		/* near call to dst (Dlabel) - pushes the return address, same rel32 shape as AJMP */
@@ -403,6 +407,10 @@ struct Inst
 	unsigned long long calluse;	/* exact ABI argument mask; zero means conservative/unknown */
 	Inst	*next;
 };
+
+/* The physical registers one instruction reads and writes; a call to an
+ * unknown callee, and inline machine code, are taken conservatively. */
+void six_usedef(Inst *in, unsigned long long *use, unsigned long long *def);
 
 /* Analyze the complete control-flow graph in `first`; returns its Inst count. */
 int six_liveness(Inst *first);

@@ -1,0 +1,5 @@
+; expect: 4: error: .ROLE 'x': both signed and unsigned
+.ARCH t
+.INCLUDE ../base.tab
+.ROLE x imm bits=8 signed unsigned
+.INSTR nop = 00

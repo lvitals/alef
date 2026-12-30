@@ -7,7 +7,6 @@
 
 #include "encode.h"
 #include "roles.h"
-#include "../objfmt/riscv_reloc.h"
 
 enum { MaxSyms = 65536 };
 
@@ -456,7 +455,7 @@ operandmatches(const char *argrole, const Operand *op)
 		c.part = 0;
 		return operandmatches(argrole, &c);
 	}
-	switch (isa_role(argrole, &role)) {
+	switch (isa_role(g_arch->roles, g_arch->nroles, argrole, &role)) {
 	case ROLE_REG:
 		/* a register's width is the role's: "mov al,0" is no `mov
 		 * reg32,imm32` (the same ModRM, another instruction) */
@@ -480,6 +479,8 @@ operandmatches(const char *argrole, const Operand *op)
 		return op->kind == OP_LABEL;
 	case ROLE_SIZED:
 		return op->kind == OP_MEM && (role.bits == 0 || op->u.mem.msize * 8 == role.bits);
+	case ROLE_COUNT:
+		return op->kind == OP_IMM && op->u.imm >= 0 && op->u.imm < 1L << role.bits;
 	case ROLE_IMM:
 		/* `ld hl,table`, `movabs reg,sym`: a symbol's address */
 		if (role.label)
@@ -490,13 +491,12 @@ operandmatches(const char *argrole, const Operand *op)
 			return 1;
 		/*
 		 * The value fits the width - the signed and the unsigned
-		 * ranges both (0xffffffff is a 32-bit mask): an imm32 record
-		 * comes before the imm64 one, and a 64-bit constant taking it
-		 * came out truncated, sign-extended back by the CPU (Lua's
-		 * MAX_LMEM as -1).
+		 * ranges both (0xffffffff is a 32-bit mask), unless the CPU
+		 * extends its sign to a wider operand (`signed`): 0xffffffff
+		 * would be -1 in `mov rax,imm32`, so the imm64 record takes it.
 		 */
 		return op->u.imm >= -(1L << (role.bits - 1)) &&
-		       op->u.imm <= (role.bits < 63 ? (1L << role.bits) - 1 : -1L);
+		       (role.bits == 63 || op->u.imm < 1L << (role.sign ? role.bits - 1 : role.bits));
 	}
 	/*
 	 * A fixed operand: a register by its name (`add ix,bc`: the forms
@@ -600,6 +600,33 @@ matchinstr(const Stmt *st)
  * trailing b/w/l/q, record that size on every memory operand (the
  * `memNN` roles match on it) and try again.
  */
+/*
+ * AT&T source names the x87 subtractions and divisions by what the
+ * original assembler emitted: when the destination is st(i) - any popping
+ * form, and the two-operand one whose destination is not st(0) - `fsub`
+ * is Intel's fsubr and `fsubr` its fsub, and so fdiv and fdivr. GNU as
+ * keeps this, and the code written for it depends on it. A line with no
+ * operands (`fsubrp`) shows no syntax and is read the same way.
+ */
+static void
+attx87(Stmt *st)
+{
+	char *r = st->mnemonic + 4;
+	size_t n;
+	int pop;
+
+	if (strncmp(st->mnemonic, "fsub", 4) != 0 && strncmp(st->mnemonic, "fdiv", 4) != 0)
+		return;
+	n = strlen(r);
+	pop = n > 0 && r[n - 1] == 'p';
+	if (strcmp(r, "") != 0 && strcmp(r, "r") != 0 && strcmp(r, "p") != 0 && strcmp(r, "rp") != 0)
+		return;		/* fsubs: from memory */
+	if (!pop && (st->noperands != 2 || st->operands[0].kind != OP_REG ||
+	             g_arch->regs[st->operands[0].u.reg].enc == 0))
+		return;
+	strcpy(r, r[0] == 'r' ? (pop ? "p" : "") : (pop ? "rp" : "r"));
+}
+
 static const TabInstr *
 matchinstr_att(Stmt *st)
 {
@@ -681,7 +708,7 @@ scanrex(const TabInstr *in, const Operand *ops, int *needrex, int *w, int *extr,
 		case TOK_MODRM_RIP:
 			/* rm is FIXED (RIP-relative, no real register there) -
 			 * only the reg operand can ever need REX.R. */
-			if (ops[t->u.modrmrip.reg_operand - 1].kind == OP_REG && regext(ops[t->u.modrmrip.reg_operand - 1].u.reg))
+			if (t->u.modrmrip.reg_operand != 0 && ops[t->u.modrmrip.reg_operand - 1].kind == OP_REG && regext(ops[t->u.modrmrip.reg_operand - 1].u.reg))
 				*extr = 1;
 			break;
 		case TOK_PLUSR:
@@ -778,6 +805,10 @@ walk(const TabInstr *in, const Operand *ops, unsigned char *codebuf, long thisof
 	unsigned char tmp[32];
 
 	scanrex(in, ops, &needrex, &w, &extr, &extx, &extb);
+	/* `mov ah,[r9]`: r9 needs a prefix that would make ah spl */
+	if (codebuf && !needrex && (extr || extx || extb))
+		die(lineno, "%s %s: this form takes no register that needs a REX prefix",
+			g_arch->name, in->mnemonic);
 
 	/* %fs:/%gs: segment override: a legacy prefix, so before everything else */
 	for (i = 0; i < in->nargs; i++)
@@ -834,11 +865,11 @@ walk(const TabInstr *in, const Operand *ops, unsigned char *codebuf, long thisof
 		}
 		case TOK_MODRM_RIP: {
 			/* mod=00, rm=101 (fixed - RIP-relative), reg = operand's
-			 * encoding. The disp32 that follows is a SEPARATE TOK_REL
+			 * encoding, or the digit. The disp32 that follows is a SEPARATE TOK_REL
 			 * token in the same record (the table-format contract's own
-			 * note on /rip=N) - this case emits only the ModRM byte. */
-			const Operand *rop = &ops[t->u.modrmrip.reg_operand - 1];
-			int reg = g_arch->regs[rop->u.reg].enc & 7;
+			 * note on modrm()) - this case emits only the ModRM byte. */
+			int reg = t->u.modrmrip.reg_operand == 0 ? t->u.modrmrip.digit :
+				g_arch->regs[ops[t->u.modrmrip.reg_operand - 1].u.reg].enc & 7;
 
 			tmp[n++] = (unsigned char)((0 << 6) | (reg << 3) | 5);
 			break;
@@ -921,7 +952,7 @@ walk(const TabInstr *in, const Operand *ops, unsigned char *codebuf, long thisof
 				 * `iop->kind == OP_MEM`: `(ix+d)`/`(iy+d)`'s own
 				 * displacement, not a literal the user wrote as a
 				 * bare number - z80.tab's own `ixmem`/`iymem` roles
-				 * (encoded as `ib=N` targeting that operand) reuse
+				 * (encoded as that operand's byte) reuse
 				 * this same token instead of a dedicated one, since
 				 * both cases just mean "emit these bytes from
 				 * SOME integer value" - only which struct member
@@ -936,6 +967,14 @@ walk(const TabInstr *in, const Operand *ops, unsigned char *codebuf, long thisof
 						die(lineno, "'%s-%s' is %ld, out of a displacement byte",
 							iop->displabel, iop->sublabel, v);
 				}
+				/* `mov al,0x12345`, an imm32 record of a byte: the
+				 * number fits, signed or not, or it is an error.  Two
+				 * bytes may hold an address, and minus an address
+				 * (`ld bc,-0xF1C9`) wraps round as addresses do */
+				if (codebuf && iop->kind == OP_IMM && t->u.imm.size < 4 &&
+				    (v < (t->u.imm.size == 2 ? -0xffffL : -(1L << (8 * t->u.imm.size - 1))) || v >= 1L << (8 * t->u.imm.size)))
+					die(lineno, "%s %s: %ld does not fit in %d byte%s", g_arch->name, in->mnemonic, v,
+						t->u.imm.size, t->u.imm.size == 1 ? "" : "s");
 				for (k = 0; k < t->u.imm.size; k++)
 					tmp[n++] = (unsigned char)(v >> (8 * k));
 			}
@@ -1080,181 +1119,169 @@ findformat(const char *name)
 	return NULL;
 }
 
-/*
- * A named field's bit shift (from the LSB) and width, given
- * TabFormat.fields[] is declared MSB-first (the table-format contract's own
- * words) - the shift is the sum of the widths of every field AFTER
- * it in the array.
- */
+/* the object-file type of a relocation the table names on a field (.RELOC,
+ * `imm@R_RISCV_HI20`) */
 static int
-fieldshift(const TabFormat *fmt, const char *name, int *widthout)
+reloctype(const char *name, int lineno)
 {
-	int off = 0, i;
+	static const struct { const char *name; int type; } types[] = {
+		{ "R_RISCV_HI20",	RelRiscvHi20 },
+		{ "R_RISCV_LO12_I",	RelRiscvLo12I },
+		{ "R_RISCV_JAL",	RelRiscvJal },
+		{ "R_RISCV_BRANCH",	RelRiscvBranch },
+		{ "R_RISCV_PCREL_HI20",	RelRiscvPcrelHi20 },
+		{ "R_RISCV_PCREL_LO12_I", RelRiscvPcrelLo12I },
+	};
+	size_t i;
 
-	for (i = fmt->nfields - 1; i >= 0; i--) {
-		if (!strcmp(fmt->fields[i].name, name)) {
-			*widthout = fmt->fields[i].width;
-			return off;
-		}
-		off += fmt->fields[i].width;
-	}
-	return -1; /* unreachable: tab2c already rejects an .INSTR that leaves a format field unbound */
+	for (i = 0; i < sizeof types / sizeof types[0]; i++)
+		if (!strcmp(types[i].name, name))
+			return types[i].type;
+	die(lineno, "internal: relocation '%s' has no object-file type", name);
+	return 0;
 }
 
-/*
- * RISC-V's own spec-fixed immediate bit-shuffle for S/B/J formats -
- * NOT table data (the table-format contract's own note: "fixed, spec-defined
- * ... implemented once in alef-as's hand-written encoder"). The B/J
- * scramble itself lives in objfmt/riscv_reloc.h so alef-ld's reloc patch
- * uses the IDENTICAL arithmetic; this wrapper keeps the (fmt,field)
- * dispatch walkfields() already has.
- */
-static unsigned
-riscv_field_bits(const char *fmtname, const char *fieldname, long raw)
-{
-	unsigned imm = (unsigned)raw;
+/* the last instruction whose relocation says what the next one's is
+ * (.RELOC next=): its place, end and symbol */
+static const TabReloc *pairreloc;
+static char pairsym[MaxIdent];
+static long pairoff, pairend, pairadd;
 
-	if (!strcmp(fmtname, "S")) {
-		if (!strcmp(fieldname, "imm_hi")) return (imm >> 5) & 0x7f;
-		if (!strcmp(fieldname, "imm_lo")) return imm & 0x1f;
-	}
-	if (!strcmp(fmtname, "B")) {
-		if (!strcmp(fieldname, "imm_hi"))
-			return riscv_btype_imm_hi((int32_t)raw);
-		if (!strcmp(fieldname, "imm_lo"))
-			return riscv_btype_imm_lo((int32_t)raw);
-	}
-	if (!strcmp(fmtname, "J")) {
-		if (!strcmp(fieldname, "imm"))
-			return riscv_jtype_imm((int32_t)raw);
-	}
-	return imm;
-}
-
+/* queue the relocation of a symbol's address or place in the instruction
+ * of len bytes at thisoff */
 static void
-queueriscvreloc(const char *name, int type, long offset, int lineno)
+fieldreloc(const TabInstr *in, const Operand *op, long thisoff, long len, int lineno)
 {
+	const char *name = in->reloc;
+	long addend = op->addend;
+	Obj6Reloc *r;
+	int i;
+
+	if (pairreloc != NULL && thisoff == pairend && op->addend == pairadd &&
+	    !strcmp(pairsym, op->u.label) && !strcmp(name, pairreloc->nextfrom)) {
+		/* the low half of the address the instruction before began:
+		 * still relative to that one */
+		name = pairreloc->nextto;
+		addend += thisoff - pairoff;
+	}
 	if (g_nrelocs >= MaxRelocs)
 		die(lineno, "too many external references (max %d)", MaxRelocs);
-	strncpy(g_relocs[g_nrelocs].name, name, sizeof g_relocs[g_nrelocs].name - 1);
-	g_relocs[g_nrelocs].name[sizeof g_relocs[g_nrelocs].name - 1] = '\0';
-	g_relocs[g_nrelocs].section = Obj6Code;
-	g_relocs[g_nrelocs].type = type;
-	g_relocs[g_nrelocs].offset = offset;
-	g_relocs[g_nrelocs].addend = 0;
-	g_nrelocs++;
+	r = &g_relocs[g_nrelocs++];
+	strncpy(r->name, op->u.label, sizeof r->name - 1);
+	r->name[sizeof r->name - 1] = '\0';
+	r->section = Obj6Code;
+	r->type = reloctype(name, lineno);
+	r->offset = thisoff;
+	r->addend = addend;
+
+	for (i = 0; i < g_arch->nrelocs; i++)
+		if (!strcmp(g_arch->relocs[i].name, name) && g_arch->relocs[i].nextfrom != NULL) {
+			pairreloc = &g_arch->relocs[i];
+			strncpy(pairsym, op->u.label, sizeof pairsym - 1);
+			pairoff = thisoff;
+			pairend = thisoff + len;
+			pairadd = op->addend;
+		}
 }
 
-/* the last `auipc rd,label` walkfields() encoded: pairs the I-type
- * instruction right after it (RelRiscvPcrelLo12I) */
-static char lastauipc[MaxIdent];
-static long lastauipcoff = -1;
+/* the range of a role's number or distance; 0: any, or checked by the match */
+static int
+rolerange(const TabInstr *in, int operand, long *lo, long *hi)
+{
+	IsaRole role;
+
+	isa_role(g_arch->roles, g_arch->nroles, in->argv[operand], &role);
+	if ((role.kind != ROLE_IMM && role.kind != ROLE_REL) || role.bits == 0 || role.bits >= 63)
+		return 0;
+	*lo = role.nosign ? 0 : -(1L << (role.bits - 1));
+	*hi = *lo + (1L << role.bits) - 1;
+	return 1;
+}
+
+/* the low bits of operand's value that no field holds, always 0: the 1 of a
+ * RISC-V distance */
+static long
+unheld(const TabInstr *in, const TabFormat *fmt, int operand)
+{
+	const TabFieldVal *fv = in->enc.fields.vals;
+	int i, k, low = 31;
+
+	for (i = 0; i < in->enc.fields.nvals; i++)
+		if (fv[i].is_operand && fv[i].operand == operand + 1)
+			for (k = 0; k < fmt->fields[fv[i].field].nparts; k++)
+				if (fmt->fields[fv[i].field].part[k].lo < low)
+					low = fmt->fields[fv[i].field].part[k].lo;
+	return (1L << low) - 1;
+}
+
+/* what the fields of an operand hold: a register's number, a number, or a
+ * target's distance - in its range, or an error, never its low bits alone.
+ * A symbol the linker places is 0 and a relocation. */
+static long
+fieldvalue(const TabInstr *in, const TabFormat *fmt, const Operand *op, int operand,
+	const unsigned char *codebuf, long thisoff, int lineno)
+{
+	const char *label = op->u.label;
+	const Sym *s;
+	IsaRole role;
+	long v, lo, hi;
+
+	if (op->kind == OP_REG)
+		return g_arch->regs[op->u.reg].enc;
+	if (op->kind == OP_IMM || (op->kind == OP_LABEL && op->sublabel[0])) {
+		v = op->kind == OP_IMM ? op->u.imm :
+			codebuf ? labeldiff(label, op->sublabel, op->addend, lineno) : 0;
+		if (rolerange(in, operand, &lo, &hi) && (v < lo || v > hi))
+			die(lineno, "%s %s: %ld is out of range (%ld to %ld)",
+				g_arch->name, in->mnemonic, v, lo, hi);
+		return v;
+	}
+	if (op->kind != OP_LABEL)
+		die(lineno, "internal: unexpected kind of operand %d of '%s'", operand + 1, in->mnemonic);
+	if (op->part)
+		die(lineno, "%s %s: a byte of the address of '%s' does not go in a field",
+			g_arch->name, in->mnemonic, label);
+
+	isa_role(g_arch->roles, g_arch->nroles, in->argv[operand], &role);
+	s = findsym(label);
+	if (role.kind == ROLE_REL && s && s->defined && s->section == Obj6Code) {
+		v = s->offset + op->addend - thisoff;
+		if (v & unheld(in, fmt, operand))
+			die(lineno, "%s %s: '%s' is at an odd distance (%ld)", g_arch->name, in->mnemonic, label, v);
+		if (rolerange(in, operand, &lo, &hi) && (v < lo || v > hi))
+			die(lineno, "%s %s: '%s' is %ld bytes away, out of reach", g_arch->name, in->mnemonic, label, v);
+		return v;
+	}
+	if (in->reloc == NULL || in->reloc_operand != operand + 1)
+		die(lineno, "%s %s: takes no symbol ('%s'): it has no relocation for one",
+			g_arch->name, in->mnemonic, label);
+	if (codebuf)
+		fieldreloc(in, op, thisoff, fmt->bits / 8, lineno);
+	return 0;
+}
 
 static long
 walkfields(const TabInstr *in, const Operand *ops, unsigned char *codebuf, long thisoff, int lineno)
 {
 	const TabFormat *fmt = findformat(in->enc.fields.format);
+	long value[MaxOperands];
 	unsigned word = 0;
-	int i;
+	int shift[32], i, off = 0;
 
 	if (!fmt)
 		die(lineno, "internal: format '%s' not found", in->enc.fields.format);
-
+	/* fields[] is declared from the top of the word down */
+	for (i = fmt->nfields - 1; i >= 0; i--) {
+		shift[i] = off;
+		off += fmt->fields[i].width;
+	}
+	for (i = 0; i < in->nargs; i++)
+		value[i] = fieldvalue(in, fmt, &ops[i], i, codebuf, thisoff, lineno);
 	for (i = 0; i < in->enc.fields.nvals; i++) {
 		const TabFieldVal *fv = &in->enc.fields.vals[i];
-		int width, shift;
-		unsigned val = 0;
 
-		shift = fieldshift(fmt, fv->field, &width);
-		if (!fv->is_operand) {
-			val = fv->literal;
-		} else {
-			const Operand *op = &ops[fv->operand - 1];
-
-			if (op->kind == OP_REG) {
-				val = (unsigned)g_arch->regs[op->u.reg].enc;
-			} else if (op->kind == OP_IMM) {
-				val = riscv_field_bits(fmt->name, fv->field, op->u.imm);
-				/*
-				 * srai's I-type encoding shares funct3 with srli;
-				 * the arithmetic-shift marker is imm[10] (0x400).
-				 * Assembler syntax takes a plain shamt - OR it in
-				 * here rather than forcing every caller to.
-				 */
-				if (!strcmp(in->mnemonic, "srai") && !strcmp(fv->field, "imm"))
-					val = (val & 0x3fu) | 0x400u;
-			} else if (op->kind == OP_LABEL) {
-				Sym *s = findsym(op->u.label);
-				long rel;
-
-				/*
-				 * U-type (lui/auipc): absolute hi20. Always a
-				 * reloc - even a same-file symbol's absolute
-				 * address is unknown until alef-ld places
-				 * sections (same reasoning as TOK_IMM's imm64
-				 * label case for x86 movabs).
-				 */
-				if (!strcmp(fmt->name, "U")) {
-					/* auipc: the symbol's distance from here,
-					 * position-independent; lui: its absolute
-					 * address */
-					int pc = !strcmp(in->mnemonic, "auipc");
-
-					if (codebuf)
-						queueriscvreloc(op->u.label, pc ? RelRiscvPcrelHi20 : RelRiscvHi20,
-							thisoff, lineno);
-					if (pc) {
-						strncpy(lastauipc, op->u.label, sizeof lastauipc - 1);
-						lastauipc[sizeof lastauipc - 1] = 0;
-						lastauipcoff = thisoff;
-					}
-					val = 0;
-				} else if (!strcmp(fmt->name, "I")) {
-					/* the low half of the auipc just before it on
-					 * the same symbol: the same PC-relative value */
-					int pc = lastauipcoff >= 0 && thisoff == lastauipcoff + 4 &&
-						!strcmp(lastauipc, op->u.label);
-
-					if (codebuf) {
-						queueriscvreloc(op->u.label, pc ? RelRiscvPcrelLo12I : RelRiscvLo12I,
-							thisoff, lineno);
-						if (pc)
-							g_relocs[g_nrelocs - 1].addend = 4;
-					}
-					val = 0;
-				} else if (!strcmp(fmt->name, "J")) {
-					if (s && s->defined && s->section == Obj6Code) {
-						rel = s->offset - thisoff;
-						val = riscv_field_bits(fmt->name, fv->field, rel);
-					} else {
-						if (codebuf)
-							queueriscvreloc(op->u.label, RelRiscvJal, thisoff, lineno);
-						val = 0;
-					}
-				} else if (!strcmp(fmt->name, "B")) {
-					/*
-					 * B-type binds the same label operand to
-					 * BOTH imm_hi and imm_lo - emit the reloc
-					 * once (on imm_hi); imm_lo just gets the
-					 * matching scrambled bits (or 0).
-					 */
-					if (s && s->defined && s->section == Obj6Code) {
-						rel = s->offset - thisoff;
-						val = riscv_field_bits(fmt->name, fv->field, rel);
-					} else {
-						if (codebuf && !strcmp(fv->field, "imm_hi"))
-							queueriscvreloc(op->u.label, RelRiscvBranch, thisoff, lineno);
-						val = 0;
-					}
-				} else {
-					die(lineno, "internal: label operand on RISC-V format '%s'", fmt->name);
-				}
-			} else {
-				die(lineno, "internal: unexpected operand kind for field '%s'", fv->field);
-			}
-		}
-		val &= (width >= 32) ? 0xffffffffu : ((1u << width) - 1);
-		word |= val << shift;
+		word |= (fv->is_operand ? isa_field_bits(&fmt->fields[fv->field], value[fv->operand - 1])
+			: fv->literal) << shift[fv->field];
 	}
 
 	if (codebuf) {
@@ -1326,6 +1353,97 @@ relax(Stmt *stmts, int nstmts, const long *insnoff)
 	return n;
 }
 
+/*
+ * A conditional branch may reach less than the body of a long `if` (4 KiB
+ * on RISC-V): one whose label of this file is further becomes, as in GNU
+ * as, the opposite branch over a jump (.FAR in the table). far[i] is the
+ * length of the two, 0 for the others; the caller then lays the code out
+ * again, until none is added (code only grows, so one marked stays needed).
+ * Returns how many it marked.
+ */
+static const TabFar *
+findfar(const Stmt *st)
+{
+	int i;
+
+	if (st->noperands < 1 || st->operands[st->noperands - 1].kind != OP_LABEL)
+		return NULL;
+	for (i = 0; i < g_arch->nfar; i++)
+		if (!strcmp(g_arch->far[i].branch, st->mnemonic))
+			return &g_arch->far[i];
+	return NULL;
+}
+
+/* the two instructions of a far branch, in opp and jump, and their records */
+static void
+farparts(const Stmt *st, Stmt *opp, Stmt *jump, const TabInstr **oppin, const TabInstr **jumpin)
+{
+	const TabFar *f = findfar(st);
+	int r;
+
+	*opp = *st;
+	strncpy(opp->mnemonic, f->opposite, sizeof opp->mnemonic - 1);
+	*jump = *st;
+	strncpy(jump->mnemonic, f->jump, sizeof jump->mnemonic - 1);
+	jump->noperands = 0;
+	if (f->reg != NULL) {
+		for (r = 0; r < g_arch->nregs && strcmp(g_arch->regs[r].name, f->reg) != 0; r++)
+			;
+		memset(&jump->operands[0], 0, sizeof jump->operands[0]);
+		jump->operands[0].kind = OP_REG;
+		jump->operands[0].u.reg = r;
+		jump->noperands = 1;
+	}
+	jump->operands[jump->noperands++] = st->operands[st->noperands - 1];
+	*oppin = matchinstr(opp);
+	*jumpin = matchinstr(jump);
+	if (*oppin == NULL || *jumpin == NULL)
+		die(st->lineno, "internal: .FAR of '%s' matches no instruction", st->mnemonic);
+}
+
+static int
+growbranches(const Stmt *stmts, int nstmts, const TabInstr *const *matched, const long *insnoff, long *far)
+{
+	int i, n = 0;
+
+	for (i = 0; i < nstmts; i++) {
+		const Operand *op;
+		const TabInstr *oppin, *jumpin;
+		const Sym *t;
+		Stmt opp, jump;
+		long d, lo, hi;
+
+		if (stmts[i].kind != STMT_INSN || far[i] || findfar(&stmts[i]) == NULL)
+			continue;
+		op = &stmts[i].operands[stmts[i].noperands - 1];
+		t = findsym(op->u.label);
+		if (t == NULL || !t->defined || t->section != Obj6Code)
+			continue;
+		d = t->offset + op->addend - insnoff[i];
+		if (!rolerange(matched[i], stmts[i].noperands - 1, &lo, &hi) || (d >= lo && d <= hi))
+			continue;
+		farparts(&stmts[i], &opp, &jump, &oppin, &jumpin);
+		far[i] = instrlength(oppin, opp.operands) + instrlength(jumpin, jump.operands);
+		n++;
+	}
+	return n;
+}
+
+static void
+farbranch(const Stmt *st, unsigned char *codebuf, long off, long len)
+{
+	const TabInstr *oppin, *jumpin;
+	Stmt opp, jump;
+	Operand *target;
+
+	farparts(st, &opp, &jump, &oppin, &jumpin);
+	target = &opp.operands[opp.noperands - 1];
+	target->kind = OP_IMM;		/* over the jump */
+	target->u.imm = len;
+	off += walkfields(oppin, opp.operands, codebuf, off, st->lineno);
+	walkfields(jumpin, jump.operands, codebuf, off, st->lineno);
+}
+
 /* The next multiple of n at or after off. n is a positive power of two
  * for .align; the modulo form is the same result. */
 static long
@@ -1350,6 +1468,7 @@ as_encode(Stmt *stmts, int nstmts, const TabArchitecture *arch,
 	Obj6Line *lines, int maxlines, int *nlines)
 {
 	long *lens, *insnoff;
+	long *far;
 	const TabInstr **matched;
 	enum { NSec = Obj6Rodata + 1 };
 	static const char *secname[NSec] = { "code", "data", "bss", "init_array", "fini_array", "rodata" };
@@ -1377,13 +1496,15 @@ as_encode(Stmt *stmts, int nstmts, const TabArchitecture *arch,
 		die(0, "out of memory");
 	g_nsyms = 0;
 	g_nrelocs = 0;
+	pairreloc = NULL;
 	g_ndvals = 0;
 	g_ddepth = 0;
 
 	lens = malloc(sizeof(long) * (size_t)nstmts);
 	matched = malloc(sizeof(const TabInstr *) * (size_t)nstmts);
 	insnoff = malloc(sizeof(long) * (size_t)nstmts);
-	if (!lens || !matched || !insnoff) {
+	far = calloc((size_t)nstmts + 1, sizeof *far);
+	if (!lens || !matched || !insnoff || !far) {
 		fprintf(stderr, "alef-as: out of memory\n");
 		exit(1);
 	}
@@ -1396,7 +1517,7 @@ as_encode(Stmt *stmts, int nstmts, const TabArchitecture *arch,
 	 * may jump/call/movabs to a label not seen yet), apply .globl.
 	 */
 	for (round = 0; ; round++) {
-	/* a second round lays the code out again after relax() */
+	/* another round lays the code out again after relax(), growbranches() */
 	g_nsyms = 0;
 	g_nrelocs = 0;
 	if (nlines)
@@ -1563,6 +1684,8 @@ as_encode(Stmt *stmts, int nstmts, const TabArchitecture *arch,
 		/* STMT_INSN */
 		if (st->section != Obj6Code)
 			die(st->lineno, "instructions are only allowed in .text");
+		if ((st->att || st->noperands == 0) && round == 0)
+			attx87(st);
 		matched[i] = matchinstr(st);
 		if (!matched[i] && st->att)
 			matched[i] = matchinstr_att(st);
@@ -1573,10 +1696,12 @@ as_encode(Stmt *stmts, int nstmts, const TabArchitecture *arch,
 		if (!matched[i])
 			die(st->lineno, "no encoding for '%s' with %d operand%s of this shape on %s",
 				st->mnemonic, st->noperands, st->noperands == 1 ? "" : "s", g_arch->name);
-		lens[i] = instrlength(matched[i], st->operands);
+		lens[i] = far[i] ? far[i] : instrlength(matched[i], st->operands);
 		secoff[Obj6Code] += lens[i];
 	}
 
+	if (growbranches(stmts, nstmts, matched, insnoff, far) > 0)
+		continue;
 	if (round > 0 || g_arch->nrelax == 0 || relax(stmts, nstmts, insnoff) == 0)
 		break;
 	}
@@ -1599,7 +1724,9 @@ as_encode(Stmt *stmts, int nstmts, const TabArchitecture *arch,
 			Stmt *st = &stmts[i];
 
 			if (st->kind == STMT_INSN) {
-				if (matched[i]->style == TAB_ENC_FIELDS)
+				if (far[i])
+					farbranch(st, codebuf, off, far[i]);
+				else if (matched[i]->style == TAB_ENC_FIELDS)
 					walkfields(matched[i], st->operands, codebuf, off, st->lineno);
 				else
 					walk(matched[i], st->operands, codebuf, off, lens[i], st->lineno);
@@ -1641,6 +1768,7 @@ as_encode(Stmt *stmts, int nstmts, const TabArchitecture *arch,
 	free(lens);
 	free(matched);
 	free(insnoff);
+	free(far);
 
 	for (i = 0; i < g_nsyms; i++) {
 		if (g_syms[i].global && !g_syms[i].defined)

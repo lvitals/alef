@@ -6,6 +6,7 @@
  *              Backend descriptor;
  *   select.c   Alef IR instruction selection, with the System V calling
  *              convention, SSE/x87 arithmetic and GNU inline asm;
+ *   peep.c     cleanup of each function's instructions;
  *   listing.c  assembly text for alef-as (-S);
  *   object.c   the relocatable object (obj6) and the standalone ELF
  *              executable.
@@ -163,6 +164,7 @@ int naliases(void);
 void setunit(const CompilationContext *c);
 int definedhere(char *name);
 void irmovmem(int op, int width, int reg, int base, long off, int load);
+void amd64_peep(Inst *first, long lo, long hi, unsigned long long result);
 void amd64_irglobal(const CompilationContext *c, const IrGlobal *g);
 void amd64_print(const CompilationContext *c, const IrModule *unit, char *path);
 void amd64_finish(const CompilationContext *c, const IrModule *unit, char *path);

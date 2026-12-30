@@ -12,9 +12,22 @@
 ; PC is nameable only as the base of the Z280's relative addressing mode.
 .REG pc PC16 0 2
 
+; memory with any displacement; the one-byte records come first in the table
+; and take the displacements they can
+.ROLE hlmem16 mem base=hl
+.ROLE ixmem16 mem base=ix
+.ROLE iymem16 mem base=iy
+.ROLE pcmem   mem base=pc
+.ROLE spmem   mem base=sp
+.ROLE hlixmem mem base=hl index=ix
+.ROLE hliymem mem base=hl index=iy
+.ROLE ixiymem mem base=ix index=iy
+
 .CLASS z280=0x20
 
 .CPU z280 classes=i8080,z80,z80ix8,z280
+
+.CLASS z280
 
 ; ---- Zilog Z280 ----
 ; Multiply and divide, register/(HL) forms (bytes cross-checked against
@@ -23,16 +36,16 @@
 ;   MULTW/MULTUW HL,rr  ED C2/C3+16rr DE:HL = HL * rr
 ;   DIV/DIVU HL,r       ED C4/C5+8r   A = HL / r, L = HL % r
 ;   DIVW/DIVUW DEHL,rr  ED CA/CB+16rr HL = DE:HL / rr, DE = DE:HL % rr
-.INSTR mult   a,r8     ED C0 /f=2:3@3 CLASS=z280
-.INSTR multu  a,r8     ED C1 /f=2:3@3 CLASS=z280
-.INSTR multw  hl,rr    ED C2 /f=2:2@4 CLASS=z280
-.INSTR multuw hl,rr    ED C3 /f=2:2@4 CLASS=z280
+.INSTR mult a, r:r8    = ED 11rrr000
+.INSTR multu a, r:r8   = ED 11rrr001
+.INSTR multw hl, r:rr  = ED 11rr0010
+.INSTR multuw hl, r:rr = ED 11rr0011
 ; DIV/DIVU have no (HL) form (their modes are R, RX, IM, DA, X, SX, RA,
 ; SR, BX - no IR), so r8n.
-.INSTR div    hl,r8n   ED C4 /f=2:3@3 CLASS=z280
-.INSTR divu   hl,r8n   ED C5 /f=2:3@3 CLASS=z280
-.INSTR divw   dehl,rr  ED CA /f=2:2@4 CLASS=z280
-.INSTR divuw  dehl,rr  ED CB /f=2:2@4 CLASS=z280
+.INSTR div  hl, r:r8n   = ED 11rrr100
+.INSTR divu hl, r:r8n   = ED 11rrr101
+.INSTR divw dehl, r:rr  = ED 11rr1010
+.INSTR divuw dehl, r:rr = ED 11rr1011
 
 ; ---- the rest of the Z280's documented additions over the Z80 ----
 ; (bytes cross-checked against n80 where it assembles them - make
@@ -44,70 +57,68 @@
 ; Manual, appendix C.  dd/dddd are little-endian 16-bit displacements;
 ; inherited Z80 (IX+d)/(IY+d) records remain the preferred short form.
 ; Load into A.
-.INSTR ld a,spmem    DD 78 iw=2 CLASS=z280
-.INSTR ld a,pcmem    FD 78 iw=2 CLASS=z280
-.INSTR ld a,hlmem16  FD 7B iw=2 CLASS=z280
-.INSTR ld a,ixmem16  FD 79 iw=2 CLASS=z280
-.INSTR ld a,iymem16  FD 7A iw=2 CLASS=z280
-.INSTR ld a,hlixmem  DD 79 CLASS=z280
-.INSTR ld a,hliymem  DD 7A CLASS=z280
-.INSTR ld a,ixiymem  DD 7B CLASS=z280
+.INSTR ld   a, m:spmem   = DD 78 m
+.INSTR ld   a, m:pcmem   = FD 78 m
+.INSTR ld   a, m:hlmem16 = FD 7B m
+.INSTR ld   a, m:ixmem16 = FD 79 m
+.INSTR ld   a, m:iymem16 = FD 7A m
+.INSTR ld   a, hlixmem   = DD 79
+.INSTR ld   a, hliymem   = DD 7A
+.INSTR ld   a, ixiymem   = DD 7B
 ; Store A.
-.INSTR ld spmem,a    ED 03 iw=1 CLASS=z280
-.INSTR ld pcmem,a    ED 23 iw=1 CLASS=z280
-.INSTR ld hlmem16,a  ED 3B iw=1 CLASS=z280
-.INSTR ld ixmem16,a  ED 2B iw=1 CLASS=z280
-.INSTR ld iymem16,a  ED 33 iw=1 CLASS=z280
-.INSTR ld hlixmem,a  ED 0B CLASS=z280
-.INSTR ld hliymem,a  ED 13 CLASS=z280
-.INSTR ld ixiymem,a  ED 1B CLASS=z280
+.EACH v,n  m:spmem,000  m:pcmem,100  m:hlmem16,111  m:ixmem16,101  m:iymem16,110
+.INSTR ld   {v}, a = ED 00{n}011 m
+.END
+.INSTR ld   hlixmem, a = ED 0B
+.INSTR ld   hliymem, a = ED 13
+.INSTR ld   ixiymem, a = ED 1B
 ; Store an immediate byte.
-.INSTR ld spmem,imm8    DD 06 iw=1 ib=2 CLASS=z280
-.INSTR ld pcmem,imm8    FD 06 iw=1 ib=2 CLASS=z280
-.INSTR ld hlmem16,imm8  FD 1E iw=1 ib=2 CLASS=z280
-.INSTR ld ixmem16,imm8  FD 0E iw=1 ib=2 CLASS=z280
-.INSTR ld iymem16,imm8  FD 16 iw=1 ib=2 CLASS=z280
-.INSTR ld hlixmem,imm8  DD 0E ib=2 CLASS=z280
-.INSTR ld hliymem,imm8  DD 16 ib=2 CLASS=z280
-.INSTR ld ixiymem,imm8  DD 1E ib=2 CLASS=z280
-.INSTR ld ripmem,imm8   DD 3E iw=1 ib=2 CLASS=z280
+.INSTR ld   m:spmem, n:imm8   = DD 06 m n
+.INSTR ld   m:pcmem, n:imm8   = FD 06 m n
+.INSTR ld   m:hlmem16, n:imm8 = FD 1E m n
+.INSTR ld   m:ixmem16, n:imm8 = FD 0E m n
+.INSTR ld   m:iymem16, n:imm8 = FD 16 m n
+.INSTR ld   hlixmem, n:imm8   = DD 0E n
+.INSTR ld   hliymem, n:imm8   = DD 16 n
+.INSTR ld   ixiymem, n:imm8   = DD 1E n
+.INSTR ld   m:ripmem, n:imm8  = DD 3E m n
 
 ; EXTS A: HL = A extended by sign; EXTS HL: DE:HL = HL extended by sign.
-.INSTR exts a  ED 64 CLASS=z280
-.INSTR exts hl ED 6C CLASS=z280
+.INSTR exts a  = ED 64
+.INSTR exts hl = ED 6C
 ; NEG HL: HL = -HL.
-.INSTR neg hl ED 4C CLASS=z280
+.INSTR neg  hl = ED 4C
 
 ; 16-bit add, subtract, compare: HL op rr / nn / (nn).
-.INSTR addw hl,rr     ED C6 /f=2:2@4 CLASS=z280
-.INSTR subw hl,rr     ED CE /f=2:2@4 CLASS=z280
-.INSTR cpw  hl,rr     ED C7 /f=2:2@4 CLASS=z280
-.INSTR addw hl,ripmem DD ED D6 iw CLASS=z280
-.INSTR subw hl,ripmem DD ED DE iw CLASS=z280
-.INSTR cpw  hl,ripmem DD ED D7 iw CLASS=z280
-.INSTR addw hl,imm16  FD ED F6 iw CLASS=z280
-.INSTR subw hl,imm16  FD ED FE iw CLASS=z280
-.INSTR cpw  hl,imm16  FD ED F7 iw CLASS=z280
+.INSTR addw hl, r:rr     = ED 11rr0110
+.INSTR subw hl, r:rr     = ED 11rr1110
+.INSTR cpw  hl, r:rr     = ED 11rr0111
+.INSTR addw hl, m:ripmem = DD ED D6 m
+.INSTR subw hl, m:ripmem = DD ED DE m
+.INSTR cpw  hl, m:ripmem = DD ED D7 m
+.INSTR addw hl, n:imm16  = FD ED F6 n
+.INSTR subw hl, n:imm16  = FD ED FE n
+.INSTR cpw  hl, n:imm16  = FD ED F7 n
 
 ; LDW: 16-bit loads through (HL), and HL through (SP+dd) - the stack
 ; relative mode, a 16-bit displacement.
-.INSTR ldw rr,(hl)     ED 06 /f=1:2@4 CLASS=z280
-.INSTR ldw (hl),rr     ED 0E /f=2:2@4 CLASS=z280
-.INSTR ldw (hl),imm16  DD 01 iw CLASS=z280
-.INSTR ldw hl,spmem    ED 04 iw=2 CLASS=z280
-.INSTR ldw spmem,hl    ED 05 iw=1 CLASS=z280
+.INSTR ldw  r:rr, (hl)    = ED 00rr0110
+.INSTR ldw  (hl), r:rr    = ED 00rr1110
+.INSTR ldw  (hl), n:imm16 = DD 01 n
+.INSTR ldw  hl, m:spmem   = ED 04 m
+.INSTR ldw  m:spmem, hl   = ED 05 m
 
 ; LDA: HL = the address an operand names, no memory access.
-.INSTR lda hl,spmem ED 02 iw=2 CLASS=z280
-.INSTR lda hl,ixmem16 ED 2A iw=2 CLASS=z280
+.INSTR lda  hl, m:spmem   = ED 02 m
+.INSTR lda  hl, m:ixmem16 = ED 2A m
 
 ; INCW/DECW rr: the Z280's spelling of INC/DEC rr (same bytes).
-.INSTR incw rr 03 /f=1:2@4 CLASS=z280
-.INSTR decw rr 0B /f=1:2@4 CLASS=z280
+.INSTR incw r:rr = 00rr0011
+.INSTR decw r:rr = 00rr1011
 
 ; The immediate (IM) forms of the 16-bit multiply and divide: FD ED and
 ; the SP slot of the rr field, as for ADDW/SUBW/CPW (cross-checked with n80).
-.INSTR multw  hl,imm16   FD ED F2 iw CLASS=z280
-.INSTR multuw hl,imm16   FD ED F3 iw CLASS=z280
-.INSTR divw   dehl,imm16 FD ED FA iw CLASS=z280
-.INSTR divuw  dehl,imm16 FD ED FB iw CLASS=z280
+.INSTR multw hl, n:imm16   = FD ED F2 n
+.INSTR multuw hl, n:imm16  = FD ED F3 n
+.INSTR divw dehl, n:imm16  = FD ED FA n
+.INSTR divuw dehl, n:imm16 = FD ED FB n

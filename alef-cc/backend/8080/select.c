@@ -411,6 +411,11 @@ struct ZSel {
 	int pend;		/* temporary whose store ended the last instruction */
 	long pendpos;		/* text position of that store */
 	long pendend;		/* and its end */
+	int *defs;		/* definitions of each temporary; later, whether it
+				 * needs no cell */
+	int *isparam;		/* 0, -1: a parameter, or 1 + the offset of the
+				 * aggregate it points at */
+	int nregp;		/* parameters that arrive in registers */
 };
 
 static int
@@ -3361,127 +3366,152 @@ zsel_irsupports(const ZCpu *cpu, const CompilationContext *c, const IrFunction *
 	return 1;
 }
 
-void
-zsel_irfunc(const ZCpu *cpu, const CompilationContext *c, const IrFunction *f)
+static void
+zselalloc(ZSel *S, const IrFunction *f)
 {
-	ZSel S;
+	memset(S, 0, sizeof *S);
+	S->f = f;
+	S->toff = malloc(sizeof(long) * (f->ntemps + 1));
+	S->soff = malloc(sizeof(long) * (f->nslots + 1));
+	S->blabel = malloc(sizeof(long) * (f->nblocks + 1));
+	S->uses = calloc(f->ntemps + 1, sizeof(int));
+	S->remat = calloc(f->ntemps + 1, sizeof(IrInst*));
+	S->narrow = calloc(f->ntemps + 1, sizeof(IrInst*));
+	S->lazy = calloc(f->ntemps + 1, sizeof(IrInst*));
+	S->wconst = calloc(f->ntemps + 1, sizeof(IrInst*));
+	S->wext = calloc(f->ntemps + 1, sizeof(IrInst*));
+	S->low = calloc(f->ntemps + 1, 1);
+	S->spill = calloc(f->ntemps + 1, 1);
+	S->wlow = calloc(f->ntemps + 1, 1);
+	S->kcount = calloc(f->ntemps + 1, sizeof(IrInst*));
+	S->wcast = calloc(f->ntemps + 1, sizeof(IrInst*));
+	S->argext = calloc(f->ntemps + 1, 1);
+	S->isparam = calloc(f->ntemps + 1, sizeof(int));
+	S->defs = calloc(f->ntemps + 1, sizeof(int));
+	if(S->toff == nil || S->soff == nil || S->blabel == nil || S->uses == nil ||
+	   S->remat == nil || S->narrow == nil || S->lazy == nil || S->isparam == nil || S->defs == nil)
+		fatal("Z80 backend: out of memory");
+}
+
+/* Reads and definitions of each temporary. */
+static void
+zcountuses(ZSel *S)
+{
+	const IrFunction *f = S->f;
 	const IrBlock *b;
 	const IrInst *i;
-	char *name;
-	long off, poff, n, fstart;
-	int k, changed, *isparam, *defs, *sused, nregp;
+	int k;
 
-	setunit(cpu, c);
-	/* slots to temporaries: on an IX frame (on the 8080's SP frame a
-	 * proc of 17_locks.l still fails with it) */
-	if(zc->near != nil && !zc->spframe) {
-		ir_promote_slots((IrFunction*)f);
-		ir_propagate_copies((IrFunction*)f);
-		ir_coalesce_copies((IrFunction*)f);
-		ir_postincrement((IrFunction*)f);
-		ir_sink_extensions((IrFunction*)f);
-	}
-	ir_order_call_args((IrFunction*)f);
-	memset(&S, 0, sizeof S);
-	S.f = f;
-	S.toff = malloc(sizeof(long) * (f->ntemps + 1));
-	S.soff = malloc(sizeof(long) * (f->nslots + 1));
-	S.blabel = malloc(sizeof(long) * (f->nblocks + 1));
-	S.uses = calloc(f->ntemps + 1, sizeof(int));
-	S.remat = calloc(f->ntemps + 1, sizeof(IrInst*));
-	S.narrow = calloc(f->ntemps + 1, sizeof(IrInst*));
-	S.lazy = calloc(f->ntemps + 1, sizeof(IrInst*));
-	S.wconst = calloc(f->ntemps + 1, sizeof(IrInst*));
-	S.wext = calloc(f->ntemps + 1, sizeof(IrInst*));
-	S.low = calloc(f->ntemps + 1, 1);
-	S.spill = calloc(f->ntemps + 1, 1);
-	S.wlow = calloc(f->ntemps + 1, 1);
-	S.kcount = calloc(f->ntemps + 1, sizeof(IrInst*));
-	S.wcast = calloc(f->ntemps + 1, sizeof(IrInst*));
-	S.argext = calloc(f->ntemps + 1, 1);
-	isparam = calloc(f->ntemps + 1, sizeof(int));
-	defs = calloc(f->ntemps + 1, sizeof(int));
-	if(S.toff == nil || S.soff == nil || S.blabel == nil || S.uses == nil ||
-	   S.remat == nil || S.narrow == nil || S.lazy == nil || isparam == nil || defs == nil)
-		fatal("Z80 backend: out of memory");
-	S.ismain = strcmp(f->name, "main") == 0;
-
-	/* reads and definitions; a CONST/ADDRESS defined once is recomputed */
 	for(b = f->blocks; b != nil; b = b->next)
 		for(i = b->first; i != nil; i = i->next) {
 			if(i->a >= 0)
-				S.uses[i->a]++;
+				S->uses[i->a]++;
 			if(i->b >= 0)
-				S.uses[i->b]++;
+				S->uses[i->b]++;
 			for(k = 0; k < i->nargs; k++)
-				S.uses[i->args[k]]++;
+				S->uses[i->args[k]]++;
 			if(i->op == IR_ASM && i->asmx != nil)
 				for(k = 0; k < i->asmx->nout + i->asmx->nin; k++) {
 					if(i->asmx->ops[k].addr >= 0)
-						S.uses[i->asmx->ops[k].addr]++;
+						S->uses[i->asmx->ops[k].addr]++;
 					if(i->asmx->ops[k].value >= 0)
-						S.uses[i->asmx->ops[k].value]++;
+						S->uses[i->asmx->ops[k].value]++;
 				}
 			if(i->dst >= 0)
-				defs[i->dst]++;
+				S->defs[i->dst]++;
 		}
 	/* a parameter arrives defined: one assigned in the body is not a
 	 * value defined once */
 	for(k = 0; k < f->nparams; k++)
-		defs[f->params[k]]++;
+		S->defs[f->params[k]]++;
+}
+
+/* A CONST/ADDRESS defined once is recomputed. */
+static void
+zfindremat(ZSel *S)
+{
+	const IrFunction *f = S->f;
+	const IrBlock *b;
+	const IrInst *i;
+
 	for(b = f->blocks; b != nil; b = b->next)
 		for(i = b->first; i != nil; i = i->next)
-			if(i->dst >= 0 && defs[i->dst] == 1 &&
+			if(i->dst >= 0 && S->defs[i->dst] == 1 &&
 			   ((i->op == IR_CONST && zsize(i->type) <= 2) ||
 			    (i->op == IR_ADDRESS && i->slotowner == nil)))
-				S.remat[i->dst] = i;
-	/* a wide integer constant only passed to calls: pushed there */
-	{
-		int *argrd = calloc(f->ntemps + 1, sizeof(int));
+				S->remat[i->dst] = i;
+}
 
-		if(argrd == nil)
-			fatal("Z80 backend: out of memory");
-		for(b = f->blocks; b != nil; b = b->next)
-			for(i = b->first; i != nil; i = i->next)
-				if(i->op == IR_CALL)
-					for(k = 0; k < i->nargs; k++)
-						if(i->argaggr == nil || i->argaggr[k] == nil)
-							argrd[i->args[k]]++;
-		for(b = f->blocks; b != nil; b = b->next)
-			for(i = b->first; i != nil; i = i->next)
-				if(i->op == IR_CONST && i->dst >= 0 && defs[i->dst] == 1 &&
-				   (i->type == IR_I32 || i->type == IR_I64) &&
-				   argrd[i->dst] == S.uses[i->dst] && S.uses[i->dst] > 0)
-					S.wconst[i->dst] = i;
-				else if(i->op == IR_CAST && i->dst >= 0 && defs[i->dst] == 1 &&
-				   (i->type == IR_I32 || i->type == IR_I64) &&
-				   zsize(f->temps[i->a]) <= 2 && zsize(f->temps[i->a]) >= 1 &&
-				   !ir_type_is_float(f->temps[i->a]) &&
-				   argrd[i->dst] == S.uses[i->dst] && S.uses[i->dst] > 0)
-					S.wext[i->dst] = i;	/* (unless lazy or narrow, below) */
-		free(argrd);
-	}
-	/* an address plus a constant, defined once: a member of a global or
-	 * local structure, recomputed too (and read or written straight) */
+/* a wide integer constant only passed to calls: pushed there */
+static void
+zfindpushed(ZSel *S)
+{
+	const IrFunction *f = S->f;
+	const IrBlock *b;
+	const IrInst *i;
+	int k;
+	int *argrd = calloc(f->ntemps + 1, sizeof(int));
+
+	if(argrd == nil)
+		fatal("Z80 backend: out of memory");
 	for(b = f->blocks; b != nil; b = b->next)
 		for(i = b->first; i != nil; i = i->next)
-			if(i->op == IR_ADD && i->dst >= 0 && defs[i->dst] == 1 && i->type == IR_PTR &&
-			   S.remat[i->a] != nil && S.remat[i->a]->op == IR_ADDRESS &&
-			   S.remat[i->a]->slotowner == nil &&
-			   S.remat[i->b] != nil && S.remat[i->b]->op == IR_CONST &&
-			   (S.remat[i->b]->imm & 0xffff) < 0x8000)
-				S.remat[i->dst] = i;
-	/* a LOAD from a recomputed address read once, later in its block,
-	 * with nothing between that writes memory: loaded by its reader */
+			if(i->op == IR_CALL)
+				for(k = 0; k < i->nargs; k++)
+					if(i->argaggr == nil || i->argaggr[k] == nil)
+						argrd[i->args[k]]++;
+	for(b = f->blocks; b != nil; b = b->next)
+		for(i = b->first; i != nil; i = i->next)
+			if(i->op == IR_CONST && i->dst >= 0 && S->defs[i->dst] == 1 &&
+			   (i->type == IR_I32 || i->type == IR_I64) &&
+			   argrd[i->dst] == S->uses[i->dst] && S->uses[i->dst] > 0)
+				S->wconst[i->dst] = i;
+			else if(i->op == IR_CAST && i->dst >= 0 && S->defs[i->dst] == 1 &&
+			   (i->type == IR_I32 || i->type == IR_I64) &&
+			   zsize(f->temps[i->a]) <= 2 && zsize(f->temps[i->a]) >= 1 &&
+			   !ir_type_is_float(f->temps[i->a]) &&
+			   argrd[i->dst] == S->uses[i->dst] && S->uses[i->dst] > 0)
+				S->wext[i->dst] = i;	/* (unless lazy or narrow, below) */
+	free(argrd);
+}
+
+/* an address plus a constant, defined once: a member of a global or
+ * local structure, recomputed too (and read or written straight) */
+static void
+zfindmembers(ZSel *S)
+{
+	const IrFunction *f = S->f;
+	const IrBlock *b;
+	const IrInst *i;
+
+	for(b = f->blocks; b != nil; b = b->next)
+		for(i = b->first; i != nil; i = i->next)
+			if(i->op == IR_ADD && i->dst >= 0 && S->defs[i->dst] == 1 && i->type == IR_PTR &&
+			   S->remat[i->a] != nil && S->remat[i->a]->op == IR_ADDRESS &&
+			   S->remat[i->a]->slotowner == nil &&
+			   S->remat[i->b] != nil && S->remat[i->b]->op == IR_CONST &&
+			   (S->remat[i->b]->imm & 0xffff) < 0x8000)
+				S->remat[i->dst] = i;
+}
+
+/* a LOAD from a recomputed address read once, later in its block,
+ * with nothing between that writes memory: loaded by its reader */
+static void
+zfindlazy(ZSel *S)
+{
+	const IrFunction *f = S->f;
+	const IrBlock *b;
+	const IrInst *i;
+
 	for(b = f->blocks; b != nil; b = b->next)
 		for(i = b->first; i != nil; i = i->next) {
 			const IrInst *j, *base;
 			unsigned long kk;
 			int reads, m;
 
-			if(i->op != IR_LOAD || i->dst < 0 || defs[i->dst] != 1 || S.uses[i->dst] != 1 ||
+			if(i->op != IR_LOAD || i->dst < 0 || S->defs[i->dst] != 1 || S->uses[i->dst] != 1 ||
 			   zsize(i->type) > 2 || ir_type_is_float(i->type) ||
-			   !zrbase(&S, S.remat[i->a], &base, &kk))
+			   !zrbase(S, S->remat[i->a], &base, &kk))
 				continue;
 			for(j = i->next; j != nil; j = j->next) {
 				reads = j->a == i->dst || j->b == i->dst;
@@ -3490,7 +3520,7 @@ zsel_irfunc(const ZCpu *cpu, const CompilationContext *c, const IrFunction *f)
 				if(reads) {
 					if(j->op != IR_ASM && j->op != IR_COPY && j->op != IR_VAARG &&
 					   j->op != IR_VACOPY && j->op != IR_VASTART)
-						S.lazy[i->dst] = i;
+						S->lazy[i->dst] = i;
 					break;
 				}
 				if(j->op == IR_STORE || j->op == IR_CALL || j->op == IR_COPY ||
@@ -3499,76 +3529,104 @@ zsel_irfunc(const ZCpu *cpu, const CompilationContext *c, const IrFunction *f)
 					break;
 			}
 		}
-	/* a byte extended to 16 bits for the next instruction (only
-	 * recomputed CONSTs, lazy LOADs and other such bytes between: none
-	 * has a cell), its only reader: not stored, its reader loads the
-	 * byte itself (zld, zldde; zcmp8 compares it) */
+}
+
+/* a byte extended to 16 bits for the next instruction (only
+ * recomputed CONSTs, lazy LOADs and other such bytes between: none
+ * has a cell), its only reader: not stored, its reader loads the
+ * byte itself (zld, zldde; zcmp8 compares it) */
+static void
+zfindnarrow(ZSel *S)
+{
+	const IrFunction *f = S->f;
+	const IrBlock *b;
+	const IrInst *i;
+	int k, changed;
+
 	do {
 		changed = 0;
 		for(b = f->blocks; b != nil; b = b->next)
 			for(i = b->first; i != nil; i = i->next) {
 				const IrInst *j;
 
-				if(i->op != IR_CAST || i->dst < 0 || defs[i->dst] != 1 || S.uses[i->dst] != 1 ||
-				   S.narrow[i->dst] != nil ||
+				if(i->op != IR_CAST || i->dst < 0 || S->defs[i->dst] != 1 || S->uses[i->dst] != 1 ||
+				   S->narrow[i->dst] != nil ||
 				   zsize(f->temps[i->a]) != 1 || ir_type_is_float(f->temps[i->a]) ||
 				   zsize(i->type) != 2 || ir_type_is_float(i->type))
 					continue;
-				for(j = i->next; j != nil && j->dst >= 0 && (S.remat[j->dst] == j ||
-				    S.lazy[j->dst] == j || S.narrow[j->dst] == j); j = j->next)
+				for(j = i->next; j != nil && j->dst >= 0 && (S->remat[j->dst] == j ||
+				    S->lazy[j->dst] == j || S->narrow[j->dst] == j); j = j->next)
 					;
 				if(j == nil || j->op == IR_ASM || (j->op == IR_CAST && zsize(j->type) > 2))
 					continue;
 				if(j->a == i->dst || j->b == i->dst)
-					S.narrow[i->dst] = i;
+					S->narrow[i->dst] = i;
 				else
 					for(k = 0; k < j->nargs; k++)
 						if(j->args[k] == i->dst)
-							S.narrow[i->dst] = i;
-				changed |= S.narrow[i->dst] != nil;
+							S->narrow[i->dst] = i;
+				changed |= S->narrow[i->dst] != nil;
 			}
 	} while(changed);
+}
 
-	/* a wide constant only counting wide shifts: not emitted */
+/* a wide constant only counting wide shifts: not emitted */
+static void
+zfindcounts(ZSel *S)
+{
+	const IrFunction *f = S->f;
+	const IrBlock *b;
+	const IrInst *i;
+
 	for(b = f->blocks; b != nil; b = b->next)
 		for(i = b->first; i != nil; i = i->next)
-			if(i->op == IR_CONST && i->dst >= 0 && defs[i->dst] == 1 &&
-			   (i->type == IR_I32 || i->type == IR_I64) && S.uses[i->dst] > 0 &&
-			   S.wconst[i->dst] == nil)
-				S.kcount[i->dst] = i;
+			if(i->op == IR_CONST && i->dst >= 0 && S->defs[i->dst] == 1 &&
+			   (i->type == IR_I32 || i->type == IR_I64) && S->uses[i->dst] > 0 &&
+			   S->wconst[i->dst] == nil)
+				S->kcount[i->dst] = i;
 	for(b = f->blocks; b != nil; b = b->next)
 		for(i = b->first; i != nil; i = i->next) {
 			int rd[256], nrd, m;
 
 			if(i->nargs + 2 > 256) {
-				memset(S.kcount, 0, (f->ntemps + 1) * sizeof(IrInst*));
+				memset(S->kcount, 0, (f->ntemps + 1) * sizeof(IrInst*));
 				break;
 			}
 			nrd = zreads(i, rd, 256);
 			for(m = 0; m < nrd; m++)
-				if(S.kcount[rd[m]] != nil &&
+				if(S->kcount[rd[m]] != nil &&
 				   !((i->op == IR_SHL || i->op == IR_SHR) && zsize(i->type) > 2 &&
 				     !ir_type_is_float(i->type) && i->b == rd[m] && i->a != rd[m]))
-					S.kcount[rd[m]] = nil;
+					S->kcount[rd[m]] = nil;
 		}
-	/* a byte or word widened to 32 bits for the next instruction, a
-	 * 32-bit sum, difference, product or bitwise operation: widened there */
+}
+
+/* a byte or word widened to 32 bits for the next instruction, a
+ * 32-bit sum, difference, product or bitwise operation: widened there */
+static void
+zfindwidened(ZSel *S)
+{
+	const IrFunction *f = S->f;
+	const IrBlock *b;
+	const IrInst *i;
+	int k;
+
 	for(b = f->blocks; b != nil; b = b->next)
 		for(i = b->first; i != nil; i = i->next) {
 			const IrInst *j;
 
-			if(i->op != IR_CAST || i->dst < 0 || i->type != IR_I32 || defs[i->dst] != 1 ||
-			   S.uses[i->dst] != 1 || zsize(f->temps[i->a]) > 2 || zsize(f->temps[i->a]) < 1 ||
-			   ir_type_is_float(f->temps[i->a]) || S.wext[i->dst] != nil)
+			if(i->op != IR_CAST || i->dst < 0 || i->type != IR_I32 || S->defs[i->dst] != 1 ||
+			   S->uses[i->dst] != 1 || zsize(f->temps[i->a]) > 2 || zsize(f->temps[i->a]) < 1 ||
+			   ir_type_is_float(f->temps[i->a]) || S->wext[i->dst] != nil)
 				continue;
-			for(j = i->next; j != nil && j->dst >= 0 && (S.remat[j->dst] == j ||
-			    S.narrow[j->dst] == j || S.lazy[j->dst] == j); j = j->next)
+			for(j = i->next; j != nil && j->dst >= 0 && (S->remat[j->dst] == j ||
+			    S->narrow[j->dst] == j || S->lazy[j->dst] == j); j = j->next)
 				;
 			if(j == nil || j->type != IR_I32 || (j->a != i->dst && j->b != i->dst))
 				continue;
 			switch(j->op) {
 			case IR_ADD: case IR_SUB: case IR_MUL: case IR_AND: case IR_OR: case IR_XOR:
-				S.wcast[i->dst] = i;
+				S->wcast[i->dst] = i;
 				break;
 			default:
 				break;
@@ -3577,52 +3635,67 @@ zsel_irfunc(const ZCpu *cpu, const CompilationContext *c, const IrFunction *f)
 	/* a widening pushed by its calls reads its source there: not a
 	 * load or a byte done by its reader */
 	for(k = 0; k < f->ntemps; k++)
-		if(S.wext[k] != nil && (S.lazy[S.wext[k]->a] != nil || S.narrow[S.wext[k]->a] != nil))
-			S.wext[k] = nil;
-	/* 16-bit sums, differences, bitwise results and left shifts whose
-	 * readers keep only the low byte: a truncation to a byte, or another
-	 * such instruction - worked out in A (zbinlow) */
-	{
-		char *bad = calloc(f->ntemps + 1, 1);
+		if(S->wext[k] != nil && (S->lazy[S->wext[k]->a] != nil || S->narrow[S->wext[k]->a] != nil))
+			S->wext[k] = nil;
+}
 
-		if(bad == nil)
-			fatal("Z80 backend: out of memory");
+/* 16-bit sums, differences, bitwise results and left shifts whose
+ * readers keep only the low byte: a truncation to a byte, or another
+ * such instruction - worked out in A (zbinlow) */
+static void
+zfindlow(ZSel *S)
+{
+	const IrFunction *f = S->f;
+	const IrBlock *b;
+	const IrInst *i;
+	int k, changed;
+	char *bad = calloc(f->ntemps + 1, 1);
+
+	if(bad == nil)
+		fatal("Z80 backend: out of memory");
+	for(b = f->blocks; b != nil; b = b->next)
+		for(i = b->first; i != nil; i = i->next)
+			if(i->dst >= 0 && S->defs[i->dst] == 1 && zlowop(S, i))
+				S->low[i->dst] = 1;
+	do {
+		changed = 0;
+		memset(bad, 0, f->ntemps + 1);
 		for(b = f->blocks; b != nil; b = b->next)
-			for(i = b->first; i != nil; i = i->next)
-				if(i->dst >= 0 && defs[i->dst] == 1 && zlowop(&S, i))
-					S.low[i->dst] = 1;
-		do {
-			changed = 0;
-			memset(bad, 0, f->ntemps + 1);
-			for(b = f->blocks; b != nil; b = b->next)
-				for(i = b->first; i != nil; i = i->next) {
-					int rd[256], nrd, m;
+			for(i = b->first; i != nil; i = i->next) {
+				int rd[256], nrd, m;
 
-					if(i->op == IR_CAST && zsize(i->type) == 1 && !ir_type_is_float(i->type))
-						continue;	/* reads the low byte */
-					if(i->dst >= 0 && S.low[i->dst]) {
-						if(i->op == IR_SHL)
-							bad[i->b] = 1;	/* a count, not a byte shifted */
-						continue;	/* reads its operands' low bytes */
-					}
-					if(i->nargs + 2 + (i->asmx != nil ? 2 * (i->asmx->nout + i->asmx->nin) : 0) > 256) {
-						memset(bad, 1, f->ntemps + 1);
-						continue;
-					}
-					nrd = zreads(i, rd, 256);
-					for(m = 0; m < nrd; m++)
-						bad[rd[m]] = 1;
+				if(i->op == IR_CAST && zsize(i->type) == 1 && !ir_type_is_float(i->type))
+					continue;	/* reads the low byte */
+				if(i->dst >= 0 && S->low[i->dst]) {
+					if(i->op == IR_SHL)
+						bad[i->b] = 1;	/* a count, not a byte shifted */
+					continue;	/* reads its operands' low bytes */
 				}
-			for(k = 0; k < f->ntemps; k++)
-				if(S.low[k] && bad[k]) {
-					S.low[k] = 0;
-					changed = 1;
+				if(i->nargs + 2 + (i->asmx != nil ? 2 * (i->asmx->nout + i->asmx->nin) : 0) > 256) {
+					memset(bad, 1, f->ntemps + 1);
+					continue;
 				}
-		} while(changed);
-		free(bad);
-	}
+				nrd = zreads(i, rd, 256);
+				for(m = 0; m < nrd; m++)
+					bad[rd[m]] = 1;
+			}
+		for(k = 0; k < f->ntemps; k++)
+			if(S->low[k] && bad[k]) {
+				S->low[k] = 0;
+				changed = 1;
+			}
+	} while(changed);
+	free(bad);
+}
 
-	/* a 32-bit shift by a constant whose readers keep 1 or 2 bytes of it */
+/* a 32-bit shift by a constant whose readers keep 1 or 2 bytes of it */
+static void
+zfindlowshifts(ZSel *S)
+{
+	const IrFunction *f = S->f;
+	const IrBlock *b;
+	const IrInst *i;
+
 	for(b = f->blocks; b != nil; b = b->next)
 		for(i = b->first; i != nil; i = i->next) {
 			const IrBlock *b2;
@@ -3630,7 +3703,7 @@ zsel_irfunc(const ZCpu *cpu, const CompilationContext *c, const IrFunction *f)
 			int need = 0, rd[256], nrd, m;
 
 			if((i->op != IR_SHL && i->op != IR_SHR) || i->type != IR_I32 || i->dst < 0 ||
-			   defs[i->dst] != 1)
+			   S->defs[i->dst] != 1)
 				continue;
 			for(b2 = f->blocks; b2 != nil && need >= 0; b2 = b2->next)
 				for(j = b2->first; j != nil && need >= 0; j = j->next) {
@@ -3650,153 +3723,199 @@ zsel_irfunc(const ZCpu *cpu, const CompilationContext *c, const IrFunction *f)
 						need = -1;
 				}
 			if(need > 0)
-				S.wlow[i->dst] = (char)need;
+				S->wlow[i->dst] = (char)need;
 		}
-	/* a value read once, later in its block: pushed by its definition and
-	 * popped by its reader, the stack's pairs nested; its reader pops it
-	 * before pushing anything (a call: its first argument pushed) */
-	if(!zc->spframe && zc->near != nil && f->frameof == nil) {
-		int *dpos = malloc((f->ntemps + 1) * sizeof(int)), *upos = malloc((f->ntemps + 1) * sizeof(int));
-		int *acc = malloc((f->ntemps + 1) * sizeof(int)), nacc;
+}
 
-		if(dpos == nil || upos == nil || acc == nil)
-			fatal("Z80 backend: out of memory");
-		for(b = f->blocks; b != nil; b = b->next) {
-			int pos = 0;
+/* May the result of i wait on the stack for its reader? */
+static int
+zpushable(ZSel *S, const IrInst *i)
+{
+	const IrFunction *f = S->f;
+	int t = i->dst;
 
-			nacc = 0;
-			for(i = b->first; i != nil; i = i->next, pos++) {
-				const IrInst *j;
-				int t = i->dst, jp, emitted, ok, m, rd[256], nrd;
-
-				if(t < 0 || defs[t] != 1 || S.uses[t] != 1 || zsize(f->temps[t]) < 1 ||
-				   zsize(f->temps[t]) > 2 || S.remat[t] != nil || S.narrow[t] != nil ||
-				   S.lazy[t] != nil || isparam[t] != 0)
-					continue;
-				switch(i->op) {
-				case IR_ADD: case IR_SUB: case IR_MUL: case IR_DIV: case IR_MOD:
-				case IR_AND: case IR_OR: case IR_XOR: case IR_SHL: case IR_SHR:
-				case IR_NEG: case IR_LOAD: case IR_CALL: case IR_CAST:
-					break;
-				case IR_CMP:
-					if(zfused(&S, i))
-						continue;
-					break;
-				default:
-					continue;
-				}
-				if(i->op == IR_CAST && (ir_type_is_float(i->type) || zsize(f->temps[i->a]) > 2))
-					continue;
-				/* its reader, in this block, and what lies between */
-				ok = 1;
-				emitted = 0;
-				jp = pos + 1;
-				for(j = i->next; j != nil; j = j->next, jp++) {
-					if(j->nargs + 2 > 256)
-						break;
-					nrd = zreads(j, rd, 256);
-					for(m = 0; m < nrd && rd[m] != t; m++)
-						;
-					if(m < nrd)
-						break;
-					if(j->op == IR_ASM || j->op == IR_ALLOCA || j->op == IR_VASTART ||
-					   j->op == IR_VAARG || j->op == IR_VACOPY || j->op == IR_FRAME)
-						ok = 0;
-					if(!(j->dst >= 0 && (S.remat[j->dst] == j || S.narrow[j->dst] == j ||
-					     S.lazy[j->dst] == j)))
-						emitted = 1;
-				}
-				if(j == nil || !ok || !emitted)
-					continue;
-				switch(j->op) {
-				case IR_ADD: case IR_SUB: case IR_MUL: case IR_DIV: case IR_MOD:
-				case IR_AND: case IR_OR: case IR_XOR: case IR_SHL: case IR_SHR:
-				case IR_NEG: case IR_CMP: case IR_LOAD: case IR_STORE:
-				case IR_BRANCH: case IR_SWITCH: case IR_RETURN:
-					break;
-				case IR_CAST:
-					if(j->dst >= 0 && (S.narrow[j->dst] == j || S.lazy[j->dst] == j))
-						ok = 0;
-					break;
-				case IR_CALL:
-					/* its argument k, pushed for it when the ones
-					 * after it already are */
-					for(k = 0; k < j->nargs && j->args[k] != t; k++)
-						;
-					if(k == j->nargs || (j->argaggr != nil && j->argaggr[k] != nil))
-						ok = 0;
-					for(m = k + 1; ok && m < j->nargs; m++)
-						if(S.spill[j->args[m]] != 2)
-							ok = 0;
-					break;
-				default:
-					ok = 0;
-				}
-				if(!ok || (j->op != IR_CALL && j->nargs > 0))
-					continue;
-				/* nested with the others: one popped per reader,
-				 * or a call's arguments in its order */
-				for(m = 0; m < nacc; m++) {
-					int d2 = dpos[acc[m]], u2 = upos[acc[m]];
-
-					if((u2 == jp && !(j->op == IR_CALL && S.spill[acc[m]] == 2)) ||
-					   (d2 < pos && pos < u2 && u2 < jp) ||
-					   (pos < d2 && d2 < jp && jp < u2))
-						break;
-				}
-				if(m < nacc)
-					continue;
-				dpos[t] = pos;
-				upos[t] = jp;
-				acc[nacc++] = t;
-				S.spill[t] = j->op == IR_CALL ? 2 : 1;
-				if(j->op == IR_CALL)
-					for(k = 0; k < j->nargs; k++)
-						if(j->args[k] == t)
-							S.argext[t] = k < 64 && (j->argsigned >> k & 1) ? IR_SIGNED : IR_UNSIGNED;
-			}
-		}
-		free(dpos);
-		free(upos);
-		free(acc);
+	if(t < 0 || S->defs[t] != 1 || S->uses[t] != 1 || zsize(f->temps[t]) < 1 ||
+	   zsize(f->temps[t]) > 2 || S->remat[t] != nil || S->narrow[t] != nil ||
+	   S->lazy[t] != nil || S->isparam[t] != 0)
+		return 0;
+	switch(i->op) {
+	case IR_ADD: case IR_SUB: case IR_MUL: case IR_DIV: case IR_MOD:
+	case IR_AND: case IR_OR: case IR_XOR: case IR_SHL: case IR_SHR:
+	case IR_NEG: case IR_LOAD: case IR_CALL: case IR_CAST:
+		break;
+	case IR_CMP:
+		if(zfused(S, i))
+			return 0;
+		break;
+	default:
+		return 0;
 	}
+	if(i->op == IR_CAST && (ir_type_is_float(i->type) || zsize(f->temps[i->a]) > 2))
+		return 0;
+	return 1;
+}
+
+/* The reader of i, at pos in its block, if it can pop it; its place in *jp. */
+static const IrInst*
+zpopper(ZSel *S, const IrInst *i, int pos, int *jp)
+{
+	int k;
+	const IrInst *j;
+	int t = i->dst, emitted, ok, m, rd[256], nrd;
+
+	ok = 1;
+	emitted = 0;
+	*jp = pos + 1;
+	for(j = i->next; j != nil; j = j->next, ++*jp) {
+		if(j->nargs + 2 > 256)
+			break;
+		nrd = zreads(j, rd, 256);
+		for(m = 0; m < nrd && rd[m] != t; m++)
+			;
+		if(m < nrd)
+			break;
+		if(j->op == IR_ASM || j->op == IR_ALLOCA || j->op == IR_VASTART ||
+		   j->op == IR_VAARG || j->op == IR_VACOPY || j->op == IR_FRAME)
+			ok = 0;
+		if(!(j->dst >= 0 && (S->remat[j->dst] == j || S->narrow[j->dst] == j ||
+		     S->lazy[j->dst] == j)))
+			emitted = 1;
+	}
+	if(j == nil || !ok || !emitted)
+		return nil;
+	switch(j->op) {
+	case IR_ADD: case IR_SUB: case IR_MUL: case IR_DIV: case IR_MOD:
+	case IR_AND: case IR_OR: case IR_XOR: case IR_SHL: case IR_SHR:
+	case IR_NEG: case IR_CMP: case IR_LOAD: case IR_STORE:
+	case IR_BRANCH: case IR_SWITCH: case IR_RETURN:
+		break;
+	case IR_CAST:
+		if(j->dst >= 0 && (S->narrow[j->dst] == j || S->lazy[j->dst] == j))
+			ok = 0;
+		break;
+	case IR_CALL:
+		/* its argument k, pushed for it when the ones
+		 * after it already are */
+		for(k = 0; k < j->nargs && j->args[k] != t; k++)
+			;
+		if(k == j->nargs || (j->argaggr != nil && j->argaggr[k] != nil))
+			ok = 0;
+		for(m = k + 1; ok && m < j->nargs; m++)
+			if(S->spill[j->args[m]] != 2)
+				ok = 0;
+		break;
+	default:
+		ok = 0;
+	}
+	if(!ok || (j->op != IR_CALL && j->nargs > 0))
+		return nil;
+	return j;
+}
+
+/* a value read once, later in its block: pushed by its definition and
+ * popped by its reader, the stack's pairs nested; its reader pops it
+ * before pushing anything (a call: its first argument pushed) */
+static void
+zfindspills(ZSel *S)
+{
+	const IrFunction *f = S->f;
+	const IrBlock *b;
+	const IrInst *i;
+	int k;
+	int *dpos, *upos, *acc, nacc;
+
+	if(zc->spframe || zc->near == nil || f->frameof != nil)
+		return;
+	dpos = malloc((f->ntemps + 1) * sizeof(int));
+	upos = malloc((f->ntemps + 1) * sizeof(int));
+	acc = malloc((f->ntemps + 1) * sizeof(int));
+	if(dpos == nil || upos == nil || acc == nil)
+		fatal("Z80 backend: out of memory");
+	for(b = f->blocks; b != nil; b = b->next) {
+		int pos = 0;
+
+		nacc = 0;
+		for(i = b->first; i != nil; i = i->next, pos++) {
+			const IrInst *j;
+			int t = i->dst, jp, m;
+
+			if(!zpushable(S, i) || (j = zpopper(S, i, pos, &jp)) == nil)
+				continue;
+			/* nested with the others: one popped per reader,
+			 * or a call's arguments in its order */
+			for(m = 0; m < nacc; m++) {
+				int d2 = dpos[acc[m]], u2 = upos[acc[m]];
+
+				if((u2 == jp && !(j->op == IR_CALL && S->spill[acc[m]] == 2)) ||
+				   (d2 < pos && pos < u2 && u2 < jp) ||
+				   (pos < d2 && d2 < jp && jp < u2))
+					break;
+			}
+			if(m < nacc)
+				continue;
+			dpos[t] = pos;
+			upos[t] = jp;
+			acc[nacc++] = t;
+			S->spill[t] = j->op == IR_CALL ? 2 : 1;
+			if(j->op == IR_CALL)
+				for(k = 0; k < j->nargs; k++)
+					if(j->args[k] == t)
+						S->argext[t] = k < 64 && (j->argsigned >> k & 1) ? IR_SIGNED : IR_UNSIGNED;
+		}
+	}
+	free(dpos);
+	free(upos);
+	free(acc);
+}
+
+/* The parameters' places; the locals start below the offset returned. */
+static long
+zplaceparams(ZSel *S)
+{
+	const IrFunction *f = S->f;
+	int k;
+	long off, poff;
 
 	/* incoming arguments: (frame+4) upward, the aggregate result pointer first */
 	poff = 4;
 	if(f->retaggr != nil) {
-		S.sret = poff;
+		S->sret = poff;
 		poff += 2;
 	}
 	off = 0;
 	/* the parameters that arrive in registers: the first locals */
-	nregp = zregparams(f);
-	for(k = 0; k < nregp; k++) {
+	for(k = 0; k < S->nregp; k++) {
 		off -= 2;
-		S.toff[f->params[k]] = off;
-		isparam[f->params[k]] = -1;
+		S->toff[f->params[k]] = off;
+		S->isparam[f->params[k]] = -1;
 	}
-	for(k = nregp; k < f->nparams; k++) {
+	for(k = S->nregp; k < f->nparams; k++) {
 		if(f->paramaggr != nil && f->paramaggr[k] != nil) {
 			/* the copy sits in the arguments; the temporary points at it */
 			off -= 2;
-			S.toff[f->params[k]] = off;
-			isparam[f->params[k]] = (int)poff + 1;
+			S->toff[f->params[k]] = off;
+			S->isparam[f->params[k]] = (int)poff + 1;
 			poff += (f->paramaggr[k]->size + 1) & ~1UL;
 			continue;
 		}
-		S.toff[f->params[k]] = poff;
-		isparam[f->params[k]] = -1;
+		S->toff[f->params[k]] = poff;
+		S->isparam[f->params[k]] = -1;
 		poff += zcell(f->temps[f->params[k]]);
 	}
-	S.vaoff = poff;
-	/* temporaries nearest IX, sharing cells; then the slots, the small
-	 * ones first */
-	for(k = 0; k < f->ntemps; k++)
-		defs[k] = isparam[k] != 0 || S.remat[k] != nil || S.narrow[k] != nil ||
-			S.lazy[k] != nil || S.wconst[k] != nil || S.wext[k] != nil || S.spill[k] ||
-			S.kcount[k] != nil || S.wcast[k] != nil ||
-			f->temps[k] == IR_VOID;
-	off = zcells(&S, f, defs, off);
+	S->vaoff = poff;
+	return off;
+}
+
+static long
+zplaceslots(ZSel *S, long off)
+{
+	const IrFunction *f = S->f;
+	const IrBlock *b;
+	const IrInst *i;
+	int k;
+	int *sused;
+	long n;
+
 	/* the slots something takes the address of (the others became
 	 * temporaries, ir_promote_slots) */
 	sused = calloc(f->nslots + 1, sizeof *sused);
@@ -3818,14 +3937,14 @@ zsel_irfunc(const ZCpu *cpu, const CompilationContext *c, const IrFunction *f)
 			long sz = (long)((f->slots[k].size + 1) & ~1UL);
 
 			if(!sused[k]) {
-				S.soff[k] = 0;
+				S->soff[k] = 0;
 				continue;
 			}
 			if(sz == 0)
 				sz = 2;
 			if(sz == n) {
 				off -= sz;
-				S.soff[k] = off;
+				S->soff[k] = off;
 			} else if(sz > n && (next < 0 || sz < next))
 				next = sz;
 		}
@@ -3833,32 +3952,65 @@ zsel_irfunc(const ZCpu *cpu, const CompilationContext *c, const IrFunction *f)
 			break;
 		n = next;
 	}
+	free(sused);
+	return off;
+}
+
+/* Where everything is in the frame; its lowest offset. */
+static long
+zlayout(ZSel *S)
+{
+	const IrFunction *f = S->f;
+	const IrBlock *b;
+	int k;
+	long off;
+
+	off = zplaceparams(S);
+	/* temporaries nearest IX, sharing cells; then the slots, the small
+	 * ones first */
+	for(k = 0; k < f->ntemps; k++)
+		S->defs[k] = S->isparam[k] != 0 || S->remat[k] != nil || S->narrow[k] != nil ||
+			S->lazy[k] != nil || S->wconst[k] != nil || S->wext[k] != nil || S->spill[k] ||
+			S->kcount[k] != nil || S->wcast[k] != nil ||
+			f->temps[k] == IR_VOID;
+	off = zcells(S, f, S->defs, off);
+	off = zplaceslots(S, off);
 	if(-off > 0x7f00)
 		fatal("Z80 backend: frame of %s is too large (%ld bytes)", f->name, -off);
 	for(b = f->blocks; b != nil; b = b->next)
-		S.blabel[b->id] = newlabel();
-	S.epilogue = newlabel();
+		S->blabel[b->id] = newlabel();
+	S->epilogue = newlabel();
 
-	name = zfuncname(f);
-	fstart = textlen;
-	emit(".text\n");
-	if(f->linkage != IR_LOCAL)
-		emit(".globl %s\n", name);
-	emit("%s:\n", name);
-	zlocline = 0;
-	zloc(f->declline);
-	if(f->naked) {
-		/* no frame, no prologue, no epilogue: the asm statements alone,
-		 * which find the arguments and return themselves */
-		for(b = f->blocks; b != nil; b = b->next)
-			for(i = b->first; i != nil; i = i->next)
-				if(i->op == IR_ASM) {
-					emit("\t.relax off\n");
-					zasmtext(i->asmx, nil, zasmcount++);
-					emit("\t.relax on\n");
-				}
-		goto done;
-	}
+	return off;
+}
+
+/* no frame, no prologue, no epilogue: the asm statements alone,
+ * which find the arguments and return themselves */
+static void
+znaked(ZSel *S)
+{
+	const IrFunction *f = S->f;
+	const IrBlock *b;
+	const IrInst *i;
+
+	for(b = f->blocks; b != nil; b = b->next)
+		for(i = b->first; i != nil; i = i->next)
+			if(i->op == IR_ASM) {
+				emit("\t.relax off\n");
+				zasmtext(i->asmx, nil, zasmcount++);
+				emit("\t.relax on\n");
+			}
+}
+
+static void
+zprologue(ZSel *S, long off)
+{
+	const IrFunction *f = S->f;
+	const IrBlock *b;
+	const IrInst *i;
+	int k;
+	long n;
+
 	zspf = 0;
 	if(zc->spframe) {
 		zspf = 1;
@@ -3871,10 +4023,10 @@ zsel_irfunc(const ZCpu *cpu, const CompilationContext *c, const IrFunction *f)
 	zlocals = 0;
 	if(!zspf) {
 		zc->enter();
-		for(k = 0; k < nregp; k++)
+		for(k = 0; k < S->nregp; k++)
 			emit("\tpush %s\n", zargreg[k]);
-		if(off + 2 * nregp != 0)
-			emit("\tld hl,%ld\n\tadd hl,sp\n\tld sp,hl\n", off + 2 * nregp);
+		if(off + 2 * S->nregp != 0)
+			emit("\tld hl,%ld\n\tadd hl,sp\n\tld sp,hl\n", off + 2 * S->nregp);
 	} else {
 		/* the locals and the word a frame pointer would occupy at
 		 * (frame): a PUSH reserves two bytes in one */
@@ -3887,93 +4039,89 @@ zsel_irfunc(const ZCpu *cpu, const CompilationContext *c, const IrFunction *f)
 		zdepth = 0;
 	}
 	for(k = 0; k < f->nparams; k++)
-		if(isparam[f->params[k]] > 0) {
-			zaddr(isparam[f->params[k]] - 1);
-			zsthl(S.toff[f->params[k]]);
+		if(S->isparam[f->params[k]] > 0) {
+			zaddr(S->isparam[f->params[k]] - 1);
+			zsthl(S->toff[f->params[k]]);
 		}
+}
 
-	for(b = f->blocks; b != nil; b = b->next) {
-		label(S.blabel[b->id]);
-		S.hlnext = -1;
-		for(i = b->first; i != nil; i = i->next) {
-			if(i->dst >= 0 && (S.remat[i->dst] == i || S.narrow[i->dst] == i ||
-			   S.lazy[i->dst] == i || S.wconst[i->dst] == i || S.wext[i->dst] == i ||
-			   S.kcount[i->dst] == i || S.wcast[i->dst] == i))
-				continue;	/* emits nothing; HL stays as it is */
-			zloc(i->line);
-			S.istart = textlen;
-			S.hl = S.hlnext;
-			S.hlnext = -1;
-			if(S.hl < 0)
-				S.pend = -1;
-			switch(i->op) {
-			case IR_CONST:	zconst(&S, i); break;
-			case IR_ADDRESS: zaddress(&S, i); break;
-			case IR_FRAME:			/* `par`: the frame its arms share */
-				zaddr(0);
-				zsetdst(&S, i->dst);
-				break;
-			case IR_LOAD:	zload(&S, i); break;
-			case IR_STORE:	zstore(&S, i); break;
-			case IR_ADD: case IR_SUB: case IR_MUL: case IR_DIV: case IR_MOD:
-			case IR_AND: case IR_OR: case IR_XOR: case IR_SHL: case IR_SHR:
-				if(zbittest(&S, i)) {
-					i = i->next->next;	/* the CMP and the BRANCH */
-					break;
-				}
-				zbinary(&S, i);
-				break;
-			case IR_NEG:	zneg(&S, i); break;
-			case IR_CMP:
-				zcmp(&S, i);
-				if(zfused(&S, i))
-					i = i->next;
-				break;
-			case IR_CAST:	zcast(&S, i); break;
-			case IR_BRANCH:	zbranch(&S, i); break;
-			case IR_JUMP:	zjump(&S, b, i->target[0]); break;
-			case IR_SWITCH:	zswitch(&S, i); break;
-			case IR_CALL:	zcall(&S, i); break;
-			case IR_RETURN:	zreturn(&S, i); break;
-			case IR_COPY:
-				if(i->agg->size > 0) {
-					zld(&S, i->a);
-					emit("\tex de,hl\n");
-					zld(&S, i->b);
-					emit("\tld bc,%lu\n", i->agg->size);
-					zcopy();
-				}
-				break;
-			case IR_VASTART:
-				zaddr(S.vaoff);
-				emit("\tpush hl\n");
-				zld(&S, i->a);
-				emit("\tpop de\n\tld (hl),e\n\tinc hl\n\tld (hl),d\n");
-				break;
-			case IR_VAARG:	zvaarg(&S, i); break;
-			case IR_VACOPY:
-				zld(&S, i->b);
-				emit("\tld e,(hl)\n\tinc hl\n\tld d,(hl)\n");
-				zld(&S, i->a);
-				emit("\tld (hl),e\n\tinc hl\n\tld (hl),d\n");
-				break;
-			case IR_VAEND:
-				break;
-			case IR_ASM:	zasm(&S, i); break;
-			case IR_ALLOCA:	zalloca(&S, i); break;
-			default:
-				fatal("Z80 backend: IR %s is not selected", ir_op_name(i->op));
-			}
+/* Selects i; the last instruction it covered (a CMP and its BRANCH...). */
+static const IrInst*
+zinst(ZSel *S, const IrBlock *b, const IrInst *i)
+{
+	switch(i->op) {
+	case IR_CONST:	zconst(S, i); break;
+	case IR_ADDRESS: zaddress(S, i); break;
+	case IR_FRAME:			/* `par`: the frame its arms share */
+		zaddr(0);
+		zsetdst(S, i->dst);
+		break;
+	case IR_LOAD:	zload(S, i); break;
+	case IR_STORE:	zstore(S, i); break;
+	case IR_ADD: case IR_SUB: case IR_MUL: case IR_DIV: case IR_MOD:
+	case IR_AND: case IR_OR: case IR_XOR: case IR_SHL: case IR_SHR:
+		if(zbittest(S, i)) {
+			i = i->next->next;	/* the CMP and the BRANCH */
+			break;
 		}
-	}
-	label(S.epilogue);
-	if(S.ismain && curopts->nostartfiles)
+		zbinary(S, i);
+		break;
+	case IR_NEG:	zneg(S, i); break;
+	case IR_CMP:
+		zcmp(S, i);
+		if(zfused(S, i))
+			i = i->next;
+		break;
+	case IR_CAST:	zcast(S, i); break;
+	case IR_BRANCH:	zbranch(S, i); break;
+	case IR_JUMP:	zjump(S, b, i->target[0]); break;
+	case IR_SWITCH:	zswitch(S, i); break;
+	case IR_CALL:	zcall(S, i); break;
+	case IR_RETURN:	zreturn(S, i); break;
+	case IR_COPY:
+		if(i->agg->size > 0) {
+			zld(S, i->a);
+			emit("\tex de,hl\n");
+			zld(S, i->b);
+			emit("\tld bc,%lu\n", i->agg->size);
+			zcopy();
+		}
+		break;
+	case IR_VASTART:
+		zaddr(S->vaoff);
+		emit("\tpush hl\n");
+		zld(S, i->a);
+		emit("\tpop de\n\tld (hl),e\n\tinc hl\n\tld (hl),d\n");
+		break;
+	case IR_VAARG:	zvaarg(S, i); break;
+	case IR_VACOPY:
+		zld(S, i->b);
+		emit("\tld e,(hl)\n\tinc hl\n\tld d,(hl)\n");
+		zld(S, i->a);
+		emit("\tld (hl),e\n\tinc hl\n\tld (hl),d\n");
+		break;
+	case IR_VAEND:
+		break;
+	case IR_ASM:	zasm(S, i); break;
+	case IR_ALLOCA:	zalloca(S, i); break;
+	default:
+		fatal("Z80 backend: IR %s is not selected", ir_op_name(i->op));
+	}	return i;
+}
+
+static void
+zepilogue(ZSel *S)
+{
+	const IrFunction *f = S->f;
+
+	label(S->epilogue);
+	if(S->ismain && curopts->nostartfiles)
 		zleave(nil);	/* an ordinary function */
-	else if(S.ismain && curopts->csource) {
+	else if(S->ismain && curopts->csource) {
 		/* C: returning from main is exit(its value) */
 		emit("\tpush hl\n\tcall exit\n");
 		zspmove(-2);
-	} else if(S.ismain) {
+	} else if(S->ismain) {
 		if(curtarget->caps.freestanding)
 			emithalt();
 		else
@@ -3982,17 +4130,26 @@ zsel_irfunc(const ZCpu *cpu, const CompilationContext *c, const IrFunction *f)
 		zleave(nil);
 	if(zspf && zdepth != 0)
 		fatal("Z80 backend: %s leaves %ld bytes pushed", f->name, zdepth);
+}
+
+/* The peephole passes over the function's text. */
+static void
+zoptimize(ZSel *S, long fstart)
+{
+	const IrFunction *f = S->f;
+	int k;
+
 	memset(zsel_cellsafe, 0, sizeof zsel_cellsafe);
 	memset(zsel_cellentry, 0, sizeof zsel_cellentry);
-	for(k = 0; k < nregp; k++) {
+	for(k = 0; k < S->nregp; k++) {
 		zsel_cellentry[256 - 2 * (k + 1)] = zargreg[k][1];	/* the low byte */
 		zsel_cellentry[256 - 2 * (k + 1) + 1] = zargreg[k][0];
 	}
 	for(k = 0; k < f->ntemps; k++)
-		if(zsize(f->temps[k]) >= 1 && zsize(f->temps[k]) <= 2 && S.toff[k] != 0 &&
-		   S.remat[k] == nil && S.narrow[k] == nil && S.lazy[k] == nil &&
-		   S.toff[k] >= -256 && S.toff[k] < 254)
-			zsel_cellsafe[256 + S.toff[k]] = zsel_cellsafe[257 + S.toff[k]] = 1;
+		if(zsize(f->temps[k]) >= 1 && zsize(f->temps[k]) <= 2 && S->toff[k] != 0 &&
+		   S->remat[k] == nil && S->narrow[k] == nil && S->lazy[k] == nil &&
+		   S->toff[k] >= -256 && S->toff[k] < 254)
+			zsel_cellsafe[256 + S->toff[k]] = zsel_cellsafe[257 + S->toff[k]] = 1;
 	textlen = fstart + zsel_peephole(textbuf + fstart, textlen - fstart);
 	if(!zspf && zc->near != nil) {
 		/* (room for the text zsel_trimframe may write in the place of
@@ -4005,33 +4162,118 @@ zsel_irfunc(const ZCpu *cpu, const CompilationContext *c, const IrFunction *f)
 		textlen = fstart + zsel_trimframe(textbuf + fstart, textlen - fstart);
 		textlen = fstart + zsel_framecalls(textbuf + fstart, textlen - fstart);
 	}
-done:
-	zfuncadd(name);
-	zspf = 0;
-	free(S.toff);
+}
+
+static void
+zselfree(ZSel *S)
+{
+	const IrFunction *f = S->f;
+
+	free(S->toff);
 	if(f->frameof == nil) {
 		/* kept for this function's par arms */
 		free(zownersoff);
 		zowner = f;
-		zownersoff = S.soff;
+		zownersoff = S->soff;
 	} else
-		free(S.soff);
-	free(S.blabel);
-	free(S.uses);
-	free(S.remat);
-	free(S.narrow);
-	free(S.lazy);
-	free(S.wconst);
-	free(S.wext);
-	free(S.low);
-	free(S.spill);
-	free(S.wlow);
-	free(S.kcount);
-	free(S.wcast);
-	free(S.argext);
-	free(sused);
-	free(isparam);
-	free(defs);
+		free(S->soff);
+	free(S->blabel);
+	free(S->uses);
+	free(S->remat);
+	free(S->narrow);
+	free(S->lazy);
+	free(S->wconst);
+	free(S->wext);
+	free(S->low);
+	free(S->spill);
+	free(S->wlow);
+	free(S->kcount);
+	free(S->wcast);
+	free(S->argext);
+	free(S->isparam);
+	free(S->defs);
+}
+
+/* Is i left to its reader, which recomputes it or does it itself? */
+static int
+zsilent(ZSel *S, const IrInst *i)
+{
+	int t = i->dst;
+
+	return t >= 0 && (S->remat[t] == i || S->narrow[t] == i || S->lazy[t] == i ||
+		S->wconst[t] == i || S->wext[t] == i || S->kcount[t] == i || S->wcast[t] == i);
+}
+
+void
+zsel_irfunc(const ZCpu *cpu, const CompilationContext *c, const IrFunction *f)
+{
+	ZSel S;
+	const IrBlock *b;
+	const IrInst *i;
+	char *name;
+	long off, fstart;
+
+	setunit(cpu, c);
+	/* slots to temporaries: on an IX frame (on the 8080's SP frame a
+	 * proc of 17_locks.l still fails with it) */
+	if(zc->near != nil && !zc->spframe) {
+		ir_promote_slots((IrFunction*)f);
+		ir_propagate_copies((IrFunction*)f);
+		ir_coalesce_copies((IrFunction*)f);
+		ir_postincrement((IrFunction*)f);
+		ir_sink_extensions((IrFunction*)f);
+	}
+	ir_order_call_args((IrFunction*)f);
+	zselalloc(&S, f);
+	S.ismain = strcmp(f->name, "main") == 0;
+	S.nregp = zregparams(f);
+
+	zcountuses(&S);
+	zfindremat(&S);
+	zfindpushed(&S);
+	zfindmembers(&S);
+	zfindlazy(&S);
+	zfindnarrow(&S);
+	zfindcounts(&S);
+	zfindwidened(&S);
+	zfindlow(&S);
+	zfindlowshifts(&S);
+	zfindspills(&S);
+	off = zlayout(&S);
+
+	name = zfuncname(f);
+	fstart = textlen;
+	emit(".text\n");
+	if(f->linkage != IR_LOCAL)
+		emit(".globl %s\n", name);
+	emit("%s:\n", name);
+	zlocline = 0;
+	zloc(f->declline);
+	if(f->naked)
+		znaked(&S);
+	else {
+		zprologue(&S, off);
+		for(b = f->blocks; b != nil; b = b->next) {
+			label(S.blabel[b->id]);
+			S.hlnext = -1;
+			for(i = b->first; i != nil; i = i->next) {
+				if(zsilent(&S, i))
+					continue;	/* emits nothing; HL stays as it is */
+				zloc(i->line);
+				S.istart = textlen;
+				S.hl = S.hlnext;
+				S.hlnext = -1;
+				if(S.hl < 0)
+					S.pend = -1;
+				i = zinst(&S, b, i);
+			}
+		}
+		zepilogue(&S);
+		zoptimize(&S, fstart);
+	}
+	zfuncadd(name);
+	zspf = 0;
+	zselfree(&S);
 }
 
 /* Basic asm at file scope: its text, as written, where it stands among

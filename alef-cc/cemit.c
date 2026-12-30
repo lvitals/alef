@@ -79,11 +79,7 @@ enum
 	 * buffers for one `proc`/`task` call site (2 synthetic - the
 	 * target function's address, the native backends' now-unused
 	 * frame size, see typroc()'s port note - plus however many real
-	 * arguments the call passes). Generous, not exact: a call with
-	 * more real arguments than this still compiles (cproccall()
-	 * falls back to an explicit TODO comment instead of an
-	 * out-of-bounds write - see its own use of Maxproccallargs
-	 * below), it just doesn't get the trampoline lowering.
+	 * arguments the call passes). A call with more is refused.
 	 */
 	Maxproccallargs	= 32,
 };
@@ -1106,11 +1102,9 @@ cproccall(FILE *f, Node *n)
 		return 0;
 
 	nargs = 0;
-	if(flatten(n->right, args, &nargs, Maxproccallargs) || nargs < 2) {
-		fprintf(f, "/* TODO(cemit): proc/task call too complex for this "
-			"port's trampoline lowering */ 0");
-		return 1;
-	}
+	if(flatten(n->right, args, &nargs, Maxproccallargs) || nargs < 2)
+		fatal("C backend: proc/task call has too many arguments (max %d)",
+			Maxproccallargs - 2);
 	/* args[0] = &func (OADDR of an ONAME), args[1] = framesize
 	 * (unused - see above), args[2..] = the real arguments. */
 	fname = csym(args[0]->left->sym->name);
@@ -1849,8 +1843,8 @@ cexpr(FILE *f, Node *n)
 	 * sides are (and every unsigned Alef type is emitted as a real
 	 * unsigned C type - see ctypename()), so plain reuse of the
 	 * signed case's operator string is correct, not an approximation.
-	 * Before this, these four fell through to the default case's
-	 * `TODO(cemit): unhandled expr` stub - emitting a bare 0 in place
+	 * Before this, these four fell through to the default case, then
+	 * a stub emitting a bare 0 in place
 	 * of the actual comparison, always false: none of samples/ ever
 	 * compares two unsigned values with </>/<=/>=. Found compiling
 	 * libalef/std/rand.l for the first time - a wraparound check
@@ -2017,8 +2011,11 @@ cexpr(FILE *f, Node *n)
 		break;
 
 	default:
-		fprintf(f, "/* TODO(cemit): unhandled expr %s */ 0", treeop[(uchar)n->type]);
-		break;
+		/* after an error the tree may be malformed and the output is
+		 * discarded: the diagnostic already given is the one to show */
+		if(nerr == 0)
+			fatal("C backend: expression %s is not supported", treeop[(uchar)n->type]);
+		fputs("0", f);
 	}
 }
 
@@ -2099,11 +2096,9 @@ cselectsetup(FILE *f, Node *cases, int *idx)
 		cselectsetup(f, cases->right, idx);
 		return;
 	}
-	if(cases->type != OCASE) {
-		fprintf(f, "/* TODO(cemit): alt: only plain channel-op cases are supported, "
-			"skipping a %s */\n", treeop[(uchar)cases->type]);
-		return;
-	}
+	if(cases->type != OCASE)
+		fatal("C backend: a %s in an alt is not supported",
+			treeop[(uchar)cases->type]);
 	caseinfo(cases->left, &chn, &issend, &dst, &val, &size, &sig);
 	if(issend) {
 		fprintf(f, "%s __alef_sv%d = ", ctypename(val->t), *idx);
@@ -2489,10 +2484,9 @@ cstmnt(FILE *f, Node *n)
 
 	case OCASE:
 		fputs("case ", f);
-		if(l && l->type == OCONST)
-			cexpr(f, l);
-		else
-			fputs("/* TODO(cemit): non-constant case */ 0", f);
+		if(l == nil || l->type != OCONST)
+			fatal("C backend: a case must be constant");
+		cexpr(f, l);
 		fputs(":\n", f);
 		cstmnt(f, r);
 		break;

@@ -1,0 +1,4 @@
+; expect: 4: error: 'cd' is no byte
+.ARCH t
+.INCLUDE ../base.tab
+.INSTR call n:addr16 = cd n

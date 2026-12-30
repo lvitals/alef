@@ -55,7 +55,7 @@ Attempts to solve these in the grammar produced dozens of shift/reduce and reduc
 
 ### 3.2.5 The feedback rules
 
-The rules implemented in `yylex_()` are, in the order they arise:
+The rules implemented in `yylex_()` and the functions it calls (`structword()`, `typeword()`, `question()`, …) are, in the order they arise:
 
 1. **Tag collapse.** After `struct`/`union`/`enum` (`Taggregate`, `Tunion`, `Tset`), the lexer peeks the next token. If it is not an already-known type, the tag is *fresh* and the construct is (so far) a definition; if a `{` follows an already-known tag, it is a legitimate completion of a forward declaration; otherwise it is a *reference* and the pair collapses into the tag's `Ttypename`. For a fresh tag followed by another identifier or a `*` (`typedef struct T Alias;`, `struct T *p;`), the tag is forward-declared on the spot (as an incomplete type) and collapsed likewise.
 2. **`struct Tag {…} Tag;`.** After the closing brace of a definition, the lexer is armed with the tag just closed (`armtag()`); the next identifier, if it is the same spelling and is followed by a bare `;`, is the (Alef-style) redundant repetition of the tag and is skipped; if it is followed by a declarator start (`[`, `=`, …) it is a real declarator name and is kept. In Alef, `typedef union V {…} V;` gives the alias the same spelling as the tag; a one-shot exception (`nextistid()`) makes the alias resolve as a plain identifier the first time it is seen. (In C sources tags are in a separate namespace and neither device is needed; Section 3.5.)

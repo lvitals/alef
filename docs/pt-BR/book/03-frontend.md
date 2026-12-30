@@ -55,7 +55,7 @@ Tentativas de resolver isso na gramática produziram dezenas de conflitos shift/
 
 ### 3.2.5 As regras de realimentação
 
-As regras implementadas em `yylex_()` são, na ordem em que surgem:
+As regras implementadas em `yylex_()` e nas funções que ela chama (`structword()`, `typeword()`, `question()`, …) são, na ordem em que surgem:
 
 1. **Colapso de tag.** Após `struct`/`union`/`enum` (`Taggregate`, `Tunion`, `Tset`), o lexer espia o próximo token. Se não for um tipo já conhecido, a tag é *nova* e a construção é (por ora) uma definição; se um `{` segue uma tag já conhecida, é a conclusão legítima de uma declaração adiantada; caso contrário é uma *referência* e o par colapsa no `Ttypename` da tag. Para uma tag nova seguida de outro identificador ou de `*` (`typedef struct T Alias;`, `struct T *p;`), a tag é declarada adiantada na hora (como tipo incompleto) e colapsada do mesmo modo.
 2. **`struct Tag {…} Tag;`.** Após a chave de fechamento de uma definição, o lexer é armado com a tag recém-fechada (`armtag()`); o próximo identificador, se tiver a mesma grafia e for seguido de um `;` puro, é a repetição redundante da tag (estilo Alef) e é pulado; se for seguido do início de um declarador (`[`, `=`, …) é um nome de declarador real e é mantido. Em Alef, `typedef union V {…} V;` dá ao alias a mesma grafia da tag; uma exceção de uso único (`nextistid()`) faz o alias resolver como identificador simples na primeira vez em que é visto. (Em fontes C as tags estão em espaço de nomes separado e nenhum dos dois artifícios é necessário; Seção 3.5.)

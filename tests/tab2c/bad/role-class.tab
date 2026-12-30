@@ -1,0 +1,5 @@
+; expect: 4: error: .ROLE 'x': no register is of class 'R9'
+.ARCH t
+.INCLUDE ../base.tab
+.ROLE x reg class=R9
+.INSTR nop = 00

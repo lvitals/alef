@@ -1,0 +1,4 @@
+; expect: 4: error: instruction 'jr rel8': a target is rel8 or rel32
+.ARCH t
+.INCLUDE ../base.tab
+.INSTR jr e:rel8 = 18 e.d

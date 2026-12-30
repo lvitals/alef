@@ -11,39 +11,38 @@
 | `alef-as/asmlib.c` | The same machinery as a library. |
 | generated `<arch>.tab.h` | The table compiled by `tab2c`. |
 
-The encoder implements the two encoding styles of the table (`bytes`, `fields`) and nothing else. It contains no architecture name; the only architecture-specific *code* it holds is the fixed immediate-bit shuffle of the RISC-V S/B/U/J formats (Section 9.4), which is a property of the format names, not of any one instruction.
+The encoder implements the two encoding styles of the table (`bytes`, `fields`) and nothing else. What it knows of a processor beyond its table is little: how a REX prefix and a ModRM byte are made, the AT&T names of the x87 subtractions and divisions (Section 9.2), and which `Obj6` relocation each relocation name of the table is.
 
 ## 9.2 Source language
 
 **Statements.** One per line: `[label:] [mnemonic operand, operand, …]` or a directive. Comments start with `;`, `#` or `//` according to the architecture's convention. Source text is lower-cased before lookup, so mnemonics and register names are case-insensitive.
 
+An x86-64 memory operand is `[base]`, `[base+disp]` or `[base+index*scale+disp]`, with a scale of 1, 2, 4 or 8 and any index but `rsp`.
+
 **Directives.** `.text`, `.data`, `.bss`, `.globl name`, `.byte`, `.ascii`, `.zero`/`.space`/`.skip`, `.align`/`.p2align`, and the GAS directives the C library's assembly needs; comments, local labels and the prefixes GAS uses are accepted. `.bss` has its own `Obj6Bss` offset space and records only its memory size in the object header, with no payload bytes. The linker page-aligns each input BSS region and zero-fills it in the final image. **Symbol visibility defaults to local**: a label is exported only after `.globl`; a `main:` without `.globl` makes the linker report "no `main` symbol found".
 
 **Operands.** Registers, immediates (constant expressions), labels, and memory references `[base + index*scale + disp]` (Intel-style for text emitted by the compiler) or `disp(base,index,scale)` (AT&T style, used by inline assembly and the C library's assembly files, together with `%reg`, `$imm`, `%fs:` segment overrides, `%st(N)`, `%ah`/`%ch` and size suffixes). The SIB byte is generated whenever the base register is `rsp`/`r12` (encoding 4), where ModRM alone cannot express it. Indirect jumps and calls, RIP-relative addressing and GAS-style constant expressions are supported.
 
-**Instruction lookup.** All records of a mnemonic are tried in table order; the first whose `ARGS` pattern matches wins — so a more specific pattern (one that requires an immediate) must precede a more general one.
+**Instruction lookup.** All records of a mnemonic are tried in table order; the first whose operands match wins — so a more specific pattern (one that requires an immediate) must precede a more general one.
+
+**x87 in AT&T syntax.** AT&T source swaps the names of `fsub`/`fsubr` and of `fdiv`/`fdivr` when the destination is `st(i)`: `fsub %st,%st(1)` is Intel's `fsubr st(1),st`. This is an old error of the original assembler that GNU `as` keeps and the C library's `.s` files rely on, so `alef-as` keeps it too, for AT&T lines and for the forms with no operand (`fsubrp`).
 
 ## 9.3 Two passes and relocations
 
 The encoder assigns every label an offset in a first pass over the statement array, using fixed-size forms for branches whose target offset is not yet known, and encodes in a second pass with all label offsets known. A reference to a symbol that is not defined in the file:
 
-* in a branch or call (`cb`/`cd` tokens) becomes a relocation of the record's declared kind (for x86-64 `R_X86_64_PC32`-like `RelPC32`);
+* in a branch or call (a `rel8`/`rel32` operand) becomes a relocation of the record's declared kind (for x86-64 `R_X86_64_PC32`-like `RelPC32`);
 * in an immediate that names a label (`mov reg64, imm64` loading an *address*) always becomes an absolute relocation (`RelAbs64`), **even for a symbol defined in the same file**, because an absolute address is known only after the linker places the sections.
 
 The relocation placeholder written into the instruction stream is zero; this is the contract with the linker (Chapter 10) and is checked when comparing objects.
 
-For the RISC-V fields style, the encoder walks the fields of the record's format (`walkfields()`), fills literal fields and operand-bound fields (`%N`), and applies the shuffle below. A label as the operand of a pure immediate field is accepted, generating the paired `HI20`/`LO12` relocations.
+For the RISC-V fields style, the encoder walks the fields of the record's format (`walkfields()`), fills the constant ones and gives each operand's fields their bits of its value. A label of the file, as the target of a branch, is a distance; any other symbol is 0 and the relocation the record names, the second instruction of an `auipc` pair having the one `next=` says (Section 8.6).
 
-## 9.4 The fixed bit shuffles
+## 9.4 Scattered immediates
 
-RISC-V scatters the bits of an immediate over the instruction word in a format-specific pattern that the table does not describe:
+RISC-V spreads the bits of an immediate over the instruction word in a pattern of each format. The table describes it, in the manual's own notation (Section 8.8.2): a branch has `imm[12|10:5]` at the top of the word and `imm[4:1|11]` near the bottom, `jal` has `imm[20|10:1|11|19:12]`. `isa_field_bits()` (`isa/roles.c`) gathers the bits of one field.
 
-* **S-type**: `imm[11:5]` → `imm_hi`, `imm[4:0]` → `imm_lo` (simple split).
-* **B-type** (branches): `imm[12|10:5]` → `imm_hi`, `imm[4:1|11]` → `imm_lo`.
-* **J-type** (`jal`): `imm[20|10:1|11|19:12]` → the single `imm` field.
-* **U-, I-, R-type**: contiguous fields, no shuffle.
-
-They are checked against the published specification bit for bit and by real execution of taken and not-taken branches (different bit patterns of the same shuffle) and of calls.
+The linker patches the same bits when it resolves a relocation, with the helpers of `objfmt/riscv_reloc.h`, since it does not read the tables. The unit test `test_isa_fields` checks that both put every value of every format in the same place.
 
 ## 9.5 Correctness pitfalls the assembler defends against
 

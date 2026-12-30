@@ -1,0 +1,4 @@
+; expect: 4: error: instruction 'jp' references undeclared relocation 'R_NONE'
+.ARCH t
+.INCLUDE ../base.tab
+.INSTR jp n:addr16 = C3 n@R_NONE

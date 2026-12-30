@@ -1,0 +1,16 @@
+# a value its field does not hold is refused, not cut to its low bits
+addi a0,a1,2048
+addi a0,a1,-2049
+addi a0,a1,5000
+ld a0,a1,4095
+sd a0,a1,5000
+slli a0,a1,64
+srli a0,a1,-1
+srai a0,a1,99
+lui a0,0x100000
+lui a0,-1
+auipc a0,9999999
+# a target at an odd distance
+beq a0,a1,x+1
+# a store has no relocation for a symbol
+sd a0,a1,x

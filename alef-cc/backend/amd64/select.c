@@ -146,6 +146,16 @@ xop(int code)
 enum { Npromote = 5 };	/* RBX, R12-R15 */
 
 typedef struct IrSel IrSel;
+typedef struct IrMode IrMode;
+
+/* An address computed by the instructions that use it: [base+index*scale+disp] */
+struct IrMode {
+	int base;
+	int index;		/* or IR_NONE */
+	int scale;
+	long disp;
+};
+
 struct IrSel {
 	const IrFunction *f;
 	long *toff;		/* temporary -> [RBP+toff] */
@@ -161,6 +171,11 @@ struct IrSel {
 	/* temporary -> its one defining CONST or slot ADDRESS: no cell, the
 	 * value is recomputed where it is used (irremat()) */
 	const IrInst **remat;
+	/* temporary -> the address its ADD computes, when only LOADs and
+	 * STOREs go through it (irmode1()); nil when it has a value */
+	IrMode **mode;
+	/* temporaries that went into some mode[], no cell and no code */
+	char *absorbed;
 	/* temporaries carried in a register from their definition to their
 	 * one use, the next instruction (irchainable()) */
 	char *chained;
@@ -230,7 +245,6 @@ irtemptype(IrSel *S, int t)
 }
 
 static void irld(IrSel *S, int reg, int t);
-static void irldpair(IrSel *S, int a, IrSign asign, int aext, int b, IrSign bsign, int bext);
 
 /*
  * Rematerialization.  A temporary assigned once, by a CONST that is not a
@@ -247,13 +261,51 @@ irrematerial(const IrInst *i)
 	return i->op == IR_ADDRESS && i->slot != IR_NONE && i->slotowner == nil;
 }
 
-/* Each operand temporary of i, counted in use[]. */
-static void
-iruses(const IrInst *i, int *use)
+/* The address instruction i goes through, when it is a folded one. */
+static const IrMode*
+irmodeof(const IrSel *S, const IrInst *i)
 {
+	if((i->op != IR_LOAD && i->op != IR_STORE) || S->mode == nil)
+		return nil;
+	return S->mode[i->a];
+}
+
+/* Whether i defines a value recomputed or read elsewhere: no code. */
+static int
+irsilent(const IrSel *S, const IrInst *i)
+{
+	if(i->dst < 0)
+		return 0;
+	return S->remat[i->dst] == i || S->mode[i->dst] != nil || S->absorbed[i->dst] ||
+		(i->op == IR_LOAD && S->alias != nil && S->alias[i->dst]);
+}
+
+/* The instruction that emits code after i, in its block. */
+static const IrInst*
+irnext(const IrSel *S, const IrInst *i)
+{
+	do
+		i = i->next;
+	while(i != nil && irsilent(S, i));
+	return i;
+}
+
+/* Each operand temporary of i, counted in use[]; a folded address counts
+ * where it is used, not where it was written. */
+static void
+iruses(const IrSel *S, const IrInst *i, int *use)
+{
+	const IrMode *m;
 	int k;
 
-	if(i->a >= 0)
+	if(i->dst >= 0 && S->mode != nil && (S->mode[i->dst] != nil || S->absorbed[i->dst]))
+		return;
+	m = irmodeof(S, i);
+	if(m != nil) {
+		use[m->base]++;
+		if(m->index != IR_NONE)
+			use[m->index]++;
+	} else if(i->a >= 0)
 		use[i->a]++;
 	if(i->b >= 0)
 		use[i->b]++;
@@ -275,8 +327,8 @@ irintlike(IrType t)
 }
 
 /*
- * Whether `d`'s result can stay in RAX for `u`, the next instruction and
- * its one use.  Both sides are limited to selections that end by storing
+ * Whether `d`'s result can stay in RAX for `u`, the next instruction that
+ * emits code and its one use.  Both sides are limited to selections that end by storing
  * the result through irst() (the producer) and read every integer
  * operand through irld() before anything else touches RAX (the
  * consumer); irld() moves the carried value aside if RAX is needed first.
@@ -285,7 +337,8 @@ static int
 irchainable(const IrSel *S, const IrInst *d, const IrInst *u)
 {
 	const IrFunction *f;
-	int t;
+	const IrMode *m;
+	int t, addr;
 
 	f = S->f;
 	t = d->dst;
@@ -305,13 +358,16 @@ irchainable(const IrSel *S, const IrInst *d, const IrInst *u)
 	default:
 		return 0;
 	}
+	m = irmodeof(S, u);
+	addr = m != nil ? m->base == t || m->index == t : u->a == t;
 	switch(u->op) {
 	case IR_LOAD:
+		return addr;
 	case IR_BRANCH:
 	case IR_SWITCH:
 		return u->a == t;
 	case IR_STORE:
-		return u->a == t || (u->b == t && irintlike(u->type));
+		return addr || (u->b == t && irintlike(u->type));
 	case IR_ADD: case IR_SUB: case IR_MUL: case IR_DIV: case IR_MOD:
 	case IR_AND: case IR_OR: case IR_XOR: case IR_SHL: case IR_SHR:
 		return irintlike(u->type) && (u->a == t || u->b == t);
@@ -326,40 +382,212 @@ irchainable(const IrSel *S, const IrInst *d, const IrInst *u)
 	}
 }
 
-/* Per function: what is rematerialized and what is carried in a register. */
+/* t's value when it is an integer constant, sign-extended from its type. */
+static int
+irconstval(const IrSel *S, int t, long *v)
+{
+	const IrInst *d;
+
+	if(t < 0 || (d = S->remat[t]) == nil || d->op != IR_CONST)
+		return 0;
+	switch(irwidth(d->type)) {
+	case 1: *v = (signed char)d->imm; break;
+	case 2: *v = (short)d->imm; break;
+	case 4: *v = (int)d->imm; break;
+	default: *v = (long)d->imm; break;
+	}
+	return 1;
+}
+
+static int
+irfits32(long v)
+{
+	return v == (long)(int)v;
+}
+
+/* Definitions and uses of every temporary, and its (last) definition. */
+static void
+ircount(const IrSel *S, int *ndef, int *nuse, const IrInst **def)
+{
+	const IrFunction *f;
+	const IrBlock *b;
+	const IrInst *i;
+	int k;
+
+	f = S->f;
+	for(k = 0; k < f->nparams; k++)
+		ndef[f->params[k]]++;
+	for(b = f->blocks; b != nil; b = b->next)
+		for(i = b->first; i != nil; i = i->next) {
+			if(i->dst >= 0) {
+				ndef[i->dst]++;
+				if(def != nil)
+					def[i->dst] = i;
+			}
+			iruses(S, i, nuse);
+		}
+}
+
+/*
+ * Addressing modes.  A pointer ADD whose result only LOADs and STOREs of
+ * its own block go through becomes their operand,
+ * [base+index*scale+disp]: `p[i].x` costs one instruction.  Every value
+ * it reads is assigned once, before it, so reading it later reads the
+ * same.
+ */
+static void
+irmode1(IrSel *S, const IrInst *i, const int *ndef, const int *nuse, const IrInst **def)
+{
+	IrMode m, *p;
+	const IrInst *d, *u;
+	int eaten[4], n, k, seen, x, c;
+	long v;
+
+	seen = 0;
+	for(u = i->next; u != nil && seen < nuse[i->dst]; u = u->next) {
+		if(u->a == i->dst) {
+			if(u->op != IR_LOAD && u->op != IR_STORE)
+				return;
+			seen++;
+		}
+		if(u->op == IR_STORE && u->b == i->dst)
+			return;
+	}
+	if(seen != nuse[i->dst] || seen == 0)
+		return;
+	m.base = i->dst;
+	m.index = IR_NONE;
+	m.scale = 1;
+	m.disp = 0;
+	n = 0;
+	d = i;
+	for(;;) {
+		/* d, a pointer ADD or SUB, computes m.base */
+		if(ndef[d->a] != 1 || ndef[d->b] != 1)
+			break;
+		if(irconstval(S, d->b, &v)) {
+			if(S->f->temps[d->b] == IR_I32 && d->sign == IR_UNSIGNED)
+				v = (long)(uint32_t)v;
+			else if(irnarrow(S->f->temps[d->b]))
+				break;
+			if(d->op == IR_SUB)
+				v = -v;
+			if(!irfits32(v) || !irfits32(m.disp + v))
+				break;
+			m.disp += v;
+		} else {
+			if(d->op != IR_ADD || m.index != IR_NONE ||
+			   irwidth(S->f->temps[d->b]) != 8)
+				break;
+			m.index = d->b;
+		}
+		m.base = d->a;
+		if(d != i)
+			eaten[n++] = d->dst;
+		d = def[m.base];
+		if(n == 2 || d == nil || nuse[m.base] != 1 || d->type != IR_PTR ||
+		   (d->op != IR_ADD && d->op != IR_SUB))
+			break;
+	}
+	if(m.base == i->dst)
+		return;
+	/* index = x * 2^k, x + c */
+	while(m.index != IR_NONE && n < 4) {
+		d = def[m.index];
+		if(d == nil || nuse[m.index] != 1 || irwidth(d->type) != 8 || d->a < 0 || d->b < 0 ||
+		   ndef[d->a] != 1 || !irconstval(S, d->b, &v))
+			break;
+		x = d->a;
+		if(d->op == IR_ADD || d->op == IR_SUB) {
+			if(!irfits32(v))
+				break;
+			v = (d->op == IR_SUB ? -v : v) * m.scale;
+			if(!irfits32(v) || !irfits32(m.disp + v))
+				break;
+			m.disp += v;
+		} else {
+			if(d->op == IR_SHL && v >= 0 && v <= 3)
+				c = 1 << v;
+			else if(d->op == IR_MUL && (v == 1 || v == 2 || v == 4 || v == 8))
+				c = (int)v;
+			else
+				break;
+			if(c * m.scale > 8)
+				break;
+			m.scale *= c;
+		}
+		eaten[n++] = m.index;
+		m.index = x;
+	}
+	if(m.index != IR_NONE && S->remat[m.index] != nil && S->remat[m.index]->op != IR_CONST)
+		return;
+	p = malloc(sizeof *p);
+	if(p == nil)
+		fatal("native backend: out of memory selecting %s", S->f->name);
+	*p = m;
+	S->mode[i->dst] = p;
+	for(k = 0; k < n; k++)
+		S->absorbed[eaten[k]] = 1;
+}
+
+/* Per function: what is rematerialized and what is folded into addresses. */
 static void
 iranalyze(IrSel *S)
 {
 	const IrFunction *f;
 	const IrBlock *b;
-	const IrInst *i;
-	int *ndef, *nuse, k;
+	const IrInst *i, **def;
+	int *ndef, *nuse;
 
 	f = S->f;
 	S->remat = mallocz((f->ntemps + 1) * sizeof S->remat[0], 1);
 	S->chained = mallocz(f->ntemps + 1, 1);
+	S->mode = mallocz((f->ntemps + 1) * sizeof S->mode[0], 1);
+	S->absorbed = mallocz(f->ntemps + 1, 1);
 	ndef = mallocz((f->ntemps + 1) * sizeof ndef[0], 1);
 	nuse = mallocz((f->ntemps + 1) * sizeof nuse[0], 1);
-	if(S->remat == nil || S->chained == nil || ndef == nil || nuse == nil)
+	def = mallocz((f->ntemps + 1) * sizeof def[0], 1);
+	if(S->remat == nil || S->chained == nil || S->mode == nil || S->absorbed == nil ||
+	   ndef == nil || nuse == nil || def == nil)
 		fatal("native backend: out of memory selecting %s", f->name);
 	S->carryt = IR_NONE;
-	for(k = 0; k < f->nparams; k++)
-		ndef[f->params[k]]++;
+	ircount(S, ndef, nuse, def);
 	for(b = f->blocks; b != nil; b = b->next)
-		for(i = b->first; i != nil; i = i->next) {
-			if(i->dst >= 0)
-				ndef[i->dst]++;
-			iruses(i, nuse);
-		}
-	for(b = f->blocks; b != nil; b = b->next)
-		for(i = b->first; i != nil; i = i->next) {
-			if(i->dst < 0 || ndef[i->dst] != 1)
-				continue;
-			if(irrematerial(i))
+		for(i = b->first; i != nil; i = i->next)
+			if(i->dst >= 0 && ndef[i->dst] == 1 && irrematerial(i))
 				S->remat[i->dst] = i;
-			else if(nuse[i->dst] == 1 && i->next != nil && irchainable(S, i, i->next))
+	/* outermost first: an ADD absorbed by a later one has no mode */
+	for(b = f->blocks; b != nil; b = b->next)
+		for(i = b->first; i != nil; i = i->next)
+			if((i->op == IR_ADD || i->op == IR_SUB) && i->type == IR_PTR &&
+			   ndef[i->dst] == 1)
+				irmode1(S, i, ndef, nuse, def);
+	free(ndef);
+	free(nuse);
+	free(def);
+}
+
+/* What is carried in a register to the next instruction, once all that
+ * emits nothing is known. */
+static void
+irchain(IrSel *S)
+{
+	const IrFunction *f;
+	const IrBlock *b;
+	const IrInst *i, *u;
+	int *ndef, *nuse;
+
+	f = S->f;
+	ndef = mallocz((f->ntemps + 1) * sizeof ndef[0], 1);
+	nuse = mallocz((f->ntemps + 1) * sizeof nuse[0], 1);
+	if(ndef == nil || nuse == nil)
+		fatal("native backend: out of memory selecting %s", f->name);
+	ircount(S, ndef, nuse, nil);
+	for(b = f->blocks; b != nil; b = b->next)
+		for(i = b->first; i != nil; i = i->next)
+			if(i->dst >= 0 && ndef[i->dst] == 1 && nuse[i->dst] == 1 && !irsilent(S, i) &&
+			   (u = irnext(S, i)) != nil && irchainable(S, i, u))
 				S->chained[i->dst] = 1;
-		}
 	free(ndef);
 	free(nuse);
 }
@@ -375,13 +603,6 @@ iranalyze(IrSel *S)
  * its frame) nor where setjmp could return twice.
  */
 static const int irpromoteregs[Npromote] = { Rbx, R12, R13, R14, R15 };
-
-static int
-irsetjmplike(const char *name)
-{
-	return strstr(name, "setjmp") != nil || strstr(name, "getcontext") != nil ||
-		strstr(name, "savectx") != nil || strcmp(name, "vfork") == 0;
-}
 
 /* The slot the rematerialized slot ADDRESS t names, or -1. */
 static int
@@ -421,6 +642,7 @@ irpromote(IrSel *S)
 	const IrFunction *f;
 	const IrBlock *b, *t;
 	const IrInst *i;
+	const IrMode *m;
 	IrType *type;
 	long *weight, *bw, best;
 	int k, j, n, pick;
@@ -443,8 +665,7 @@ irpromote(IrSel *S)
 		goto done;
 	for(b = f->blocks; b != nil; b = b->next)
 		for(i = b->first; i != nil; i = i->next)
-			if(i->op == IR_FRAME || (i->op == IR_CALL &&
-			   (i->callee == nil ? 0 : irsetjmplike(i->callee->name))))
+			if(i->op == IR_FRAME || (i->op == IR_CALL && ir_returns_twice(i->callee)))
 				goto done;
 	/* a block inside a loop (between a back edge's target and source)
 	 * weighs 8 times more per level */
@@ -468,7 +689,13 @@ irpromote(IrSel *S)
 			if(i->op == IR_ADDRESS && i->slot != IR_NONE && i->slotowner == nil &&
 			   (i->dst < 0 || S->remat[i->dst] != i))
 				weight[i->slot] = -1;	/* an address that is not recomputed escapes */
-			irslotuse(S, i, i->a, i->op == IR_LOAD || i->op == IR_STORE, type, weight, bw[b->id]);
+			if(i->dst >= 0 && (S->mode[i->dst] != nil || S->absorbed[i->dst]))
+				continue;
+			m = irmodeof(S, i);
+			if(m != nil)
+				irslotuse(S, i, m->base, 0, type, weight, bw[b->id]);
+			else
+				irslotuse(S, i, i->a, i->op == IR_LOAD || i->op == IR_STORE, type, weight, bw[b->id]);
 			irslotuse(S, i, i->b, 0, type, weight, bw[b->id]);
 			for(k = 0; k < i->nargs; k++)
 				irslotuse(S, i, i->args[k], 0, type, weight, bw[b->id]);
@@ -509,11 +736,15 @@ irstoresto(const IrSel *S, const IrInst *i, int k)
 
 /* How many times i reads temporary t. */
 static int
-irreads(const IrInst *i, int t)
+irreads(const IrSel *S, const IrInst *i, int t)
 {
+	const IrMode *m;
 	int n, k;
 
-	n = (i->a == t) + (i->b == t);
+	if(i->dst >= 0 && (S->mode[i->dst] != nil || S->absorbed[i->dst]))
+		return 0;
+	m = irmodeof(S, i);
+	n = (m != nil ? (m->base == t) + (m->index == t) : i->a == t) + (i->b == t);
 	for(k = 0; k < i->nargs; k++)
 		n += i->args[k] == t;
 	if(i->asmx != nil)
@@ -534,21 +765,15 @@ iralias(IrSel *S)
 	const IrBlock *b;
 	const IrInst *i, *u;
 	int *ndef, *nuse, k, t, seen, ok;
+	char *alias;
 
 	f = S->f;
-	S->alias = mallocz(f->ntemps + 1, 1);
+	alias = mallocz(f->ntemps + 1, 1);
 	ndef = mallocz((f->ntemps + 1) * sizeof ndef[0], 1);
 	nuse = mallocz((f->ntemps + 1) * sizeof nuse[0], 1);
-	if(S->alias == nil || ndef == nil || nuse == nil)
+	if(alias == nil || ndef == nil || nuse == nil)
 		fatal("native backend: out of memory selecting %s", f->name);
-	for(k = 0; k < f->nparams; k++)
-		ndef[f->params[k]]++;
-	for(b = f->blocks; b != nil; b = b->next)
-		for(i = b->first; i != nil; i = i->next) {
-			if(i->dst >= 0)
-				ndef[i->dst]++;
-			iruses(i, nuse);
-		}
+	ircount(S, ndef, nuse, nil);
 	for(b = f->blocks; b != nil; b = b->next)
 		for(i = b->first; i != nil; i = i->next) {
 			if(i->op != IR_LOAD || i->dst < 0 || ndef[i->dst] != 1 ||
@@ -561,7 +786,7 @@ iralias(IrSel *S)
 			for(u = i->next; u != nil; u = u->next) {
 				/* a store reads its value before it writes: a last
 				 * use there is fine */
-				seen += irreads(u, t);
+				seen += irreads(S, u, t);
 				if(seen >= nuse[t])
 					break;
 				if(irstoresto(S, u, k)) {
@@ -569,11 +794,10 @@ iralias(IrSel *S)
 					break;
 				}
 			}
-			if(ok && seen == nuse[t] && nuse[t] > 0) {
-				S->alias[t] = (char)S->slotreg[k];
-				S->chained[t] = 0;
-			}
+			if(ok && seen == nuse[t] && nuse[t] > 0)
+				alias[t] = (char)S->slotreg[k];
 		}
+	S->alias = alias;
 	free(ndef);
 	free(nuse);
 }
@@ -608,7 +832,10 @@ irremat(IrSel *S, int reg, const IrInst *i)
 	Inst *in;
 
 	if(i->op == IR_CONST) {
-		sixconst(AMOV, 8, reg, (long)i->imm);
+		if(irwidth(i->type) <= 4)
+			sixconst(AMOV, 4, reg, (long)(int)i->imm);
+		else
+			sixconst(AMOV, 8, reg, (long)i->imm);
 		return;
 	}
 	in = sixinst(ALEA, 8);
@@ -616,25 +843,42 @@ irremat(IrSel *S, int reg, const IrInst *i)
 	irmem(&in->src, Rbp, S->soff[i->slot]);
 }
 
+/* t in a register: a promoted slot's own, else loaded into reg. */
+static int
+irinreg(IrSel *S, int t, int reg)
+{
+	if(S->remat[t] == nil && S->alias[t] != 0)
+		return S->alias[t];
+	irld(S, reg, t);
+	return reg;
+}
+
 /*
  * The memory a pointer temporary addresses: a slot of this frame directly
- * when it is a rematerialized slot ADDRESS, else [reg] with the pointer
- * loaded into reg.
+ * when it is a rematerialized slot ADDRESS, a folded address (irmode1()),
+ * else [reg] with the pointer loaded into reg.  An index goes in RDX.
  */
 static void
-iraddrmem(IrSel *S, int t, int reg, int *base, long *off)
+iraddrmem(IrSel *S, int t, int reg, Adres *a)
 {
+	const IrMode *m;
 	const IrInst *d;
 
+	m = S->mode[t];
+	if(m != nil)
+		t = m->base;
 	d = S->remat[t];
-	if(d != nil && d->op == IR_ADDRESS) {
-		*base = Rbp;
-		*off = S->soff[d->slot];
+	if(d != nil && d->op == IR_ADDRESS)
+		irmem(a, Rbp, S->soff[d->slot]);
+	else
+		irmem(a, irinreg(S, t, reg), 0);
+	if(m == nil)
 		return;
+	a->ival += m->disp;
+	if(m->index != IR_NONE) {
+		a->index = irinreg(S, m->index, Rdx);
+		a->scale = m->scale;
 	}
-	irld(S, reg, t);
-	*base = reg;
-	*off = 0;
 }
 
 static void
@@ -864,6 +1108,31 @@ irjcc(IrPred pred, IrSign sign)
 	return AJEQ;
 }
 
+static void irldpair(IrSel*, int, IrSign, int, int, IrSign, int);
+
+/* The flags of an integer comparison, narrow operands extended by sign. */
+static void
+ircmpint(IrSel *S, const IrInst *i, IrSign sign)
+{
+	IrType t;
+	long v;
+	int w;
+
+	t = irtemptype(S, i->a);
+	w = irnarrow(t) ? 8 : iropw(t);
+	if(irconstval(S, i->b, &v)) {
+		if(irnarrow(t) && sign == IR_UNSIGNED)
+			v &= t == IR_I8 ? 0xff : 0xffff;
+		if(irfits32(v)) {
+			irldint(S, Rax, i->a, sign);
+			sixconst(ACMP, w, Rax, v);
+			return;
+		}
+	}
+	irldpair(S, i->a, sign, 1, i->b, sign, 1);
+	sixreg(ACMP, w, Rax, Rcx);
+}
+
 static void
 ircmp(IrSel *S, const IrInst *i)
 {
@@ -951,9 +1220,7 @@ ircmp(IrSel *S, const IrInst *i)
 		return;
 	}
 	sign = i->pred == IR_EQ || i->pred == IR_NE ? IR_UNSIGNED : i->sign;
-	irldpair(S, i->a, sign, 1, i->b, sign, 1);
-	w = irnarrow(t) ? 8 : iropw(t);
-	sixreg(ACMP, w, Rax, Rcx);
+	ircmpint(S, i, sign);
 	irsetcc(S, i->dst, irjcc(i->pred, sign), -1);
 }
 
@@ -972,6 +1239,92 @@ irldpair(IrSel *S, int a, IrSign asign, int aext, int b, IrSign bsign, int bext)
 	}
 	if(aext) irldint(S, Rax, a, asign); else irld(S, Rax, a);
 	if(bext) irldint(S, Rcx, b, bsign); else irld(S, Rcx, b);
+}
+
+/* log2 of a power of two, else -1. */
+static int
+irlog2(uvlong v)
+{
+	int k;
+
+	if(v == 0 || (v & (v - 1)) != 0)
+		return -1;
+	for(k = 0; (v >> k) != 1; k++)
+		;
+	return k;
+}
+
+/*
+ * An integer operation with a constant operand, in the immediate form or
+ * a cheaper equivalent; 0 when there is none (nothing was emitted).
+ */
+static int
+irbinimm(IrSel *S, const IrInst *i, int op)
+{
+	IrType t;
+	uvlong u;
+	long v;
+	int a, w, k;
+
+	t = i->type;
+	w = t == IR_PTR ? 8 : iropw(t);
+	a = i->a;
+	if(!irconstval(S, i->b, &v)) {
+		if(t == IR_PTR || (i->op != IR_ADD && i->op != IR_MUL && i->op != IR_AND &&
+		   i->op != IR_OR && i->op != IR_XOR) || !irconstval(S, i->a, &v))
+			return 0;
+		a = i->b;
+	}
+	u = (uvlong)v;
+	if(irwidth(irtemptype(S, i->b)) < 8)
+		u &= ((uvlong)1 << (8 * irwidth(irtemptype(S, i->b)))) - 1;
+	switch(i->op) {
+	case IR_SHL:
+	case IR_SHR:
+		/* the machine counts modulo the width it shifts */
+		if(i->op == IR_SHR) {
+			irldint(S, Rax, a, i->sign);
+			if(irnarrow(t))
+				w = 8;
+		} else
+			irld(S, Rax, a);
+		v &= w == 8 ? 63 : 31;
+		if(v != 0)
+			sixconst(i->op == IR_SHL ? ASHL : i->sign == IR_SIGNED ? ASAR : ASHR, w, Rax, v);
+		break;
+	case IR_MUL:
+		k = irlog2(u);
+		if(k < 0 && !irfits32(v))
+			return 0;
+		irld(S, Rax, a);
+		if(k > 0)
+			sixconst(ASHL, w, Rax, k);
+		else if(k < 0)
+			sixconst(AIMUL, w, Rax, v);
+		break;
+	case IR_DIV:
+	case IR_MOD:
+		k = irlog2(u);
+		if(i->sign == IR_SIGNED || k < 0 || (i->op == IR_MOD && k > 31))
+			return 0;
+		irldint(S, Rax, a, IR_UNSIGNED);
+		if(i->op == IR_MOD)
+			/* k == 31 or less: the mask is a positive imm32 */
+			sixconst(AAND, w, Rax, ((long)1 << k) - 1);
+		else if(k > 0)
+			sixconst(ASHR, w, Rax, k);
+		break;
+	default:
+		if(t == IR_PTR && i->sign == IR_UNSIGNED)
+			v = (long)u;
+		if(!irfits32(v))
+			return 0;
+		irld(S, Rax, a);
+		sixconst(op, w, Rax, v);
+		break;
+	}
+	irst(S, i->dst, Rax);
+	return 1;
 }
 
 static void
@@ -1003,6 +1356,8 @@ irbinary(IrSel *S, const IrInst *i)
 		irstx(S, i->dst, Xmm0);
 		return;
 	}
+	if(irbinimm(S, i, iop[i->op]))
+		return;
 	if(t == IR_PTR) {
 		/* ptr ± integer offset (bytes) */
 		irldpair(S, i->a, 0, 0, i->b, i->sign, 1);
@@ -1311,61 +1666,59 @@ static void
 irload(IrSel *S, const IrInst *i)
 {
 	Inst *in;
-	long off;
-	int base, r;
+	Adres m;
+	int r;
 
 	if((r = irslotreg(S, i->a)) >= 0) {
 		sixreg(AMOV, 8, Rax, r);
 		irst(S, i->dst, Rax);
 		return;
 	}
-	iraddrmem(S, i->a, Rcx, &base, &off);
+	memset(&m, 0, sizeof m);
+	iraddrmem(S, i->a, Rcx, &m);
 	if(i->type == IR_FX) {
-		irx87(AFLD, 16, base, off);
+		in = sixinst(AFLD, 16);
+		in->src = m;
 		irfstp(S, i->dst);
 		return;
 	}
-	if(ir_type_is_float(i->type)) {
-		in = sixinst(AMOVSD, irwidth(i->type));
-		in->dst.type = Dreg; in->dst.reg = Xmm0;
-		irmem(&in->src, base, off);
+	r = ir_type_is_float(i->type);
+	in = sixinst(r ? AMOVSD : AMOV, irwidth(i->type));
+	in->dst.type = Dreg; in->dst.reg = r ? Xmm0 : Rax;
+	in->src = m;
+	if(r)
 		irstx(S, i->dst, Xmm0);
-		return;
-	}
-	in = sixinst(AMOV, irwidth(i->type));
-	in->dst.type = Dreg; in->dst.reg = Rax;
-	irmem(&in->src, base, off);
-	irst(S, i->dst, Rax);
+	else
+		irst(S, i->dst, Rax);
 }
 
 static void
 irstore(IrSel *S, const IrInst *i)
 {
 	Inst *in;
-	long off;
-	int base, r;
+	Adres m;
+	int r;
 
 	if((r = irslotreg(S, i->a)) >= 0) {
 		irld(S, r, i->b);
 		return;
 	}
-	iraddrmem(S, i->a, Rcx, &base, &off);
+	memset(&m, 0, sizeof m);
+	iraddrmem(S, i->a, Rcx, &m);
 	if(i->type == IR_FX) {
 		irfld(S, i->b);
-		irx87(AFSTP, 16, base, off);
+		in = sixinst(AFSTP, 16);
+		in->dst = m;
 		return;
 	}
-	if(ir_type_is_float(i->type)) {
+	r = ir_type_is_float(i->type);
+	if(r)
 		irldx(S, Xmm0, i->b);
-		in = sixinst(AMOVSD, irwidth(i->type));
-		irmem(&in->dst, base, off);
-		in->src.type = Dreg; in->src.reg = Xmm0;
-		return;
-	}
-	irld(S, Rax, i->b);
-	in = sixinst(AMOV, irwidth(i->type));
-	irmem(&in->dst, base, off);
-	in->src.type = Dreg; in->src.reg = Rax;
+	else
+		irld(S, Rax, i->b);
+	in = sixinst(r ? AMOVSD : AMOV, irwidth(i->type));
+	in->dst = m;
+	in->src.type = Dreg; in->src.reg = r ? Xmm0 : Rax;
 }
 
 /*
@@ -2024,8 +2377,7 @@ irbranch(IrSel *S, const IrInst *i)
 	IrType t;
 
 	t = irldint(S, Rax, i->a, IR_UNSIGNED);
-	sixconst(AMOV, 8, Rcx, 0);
-	sixreg(ACMP, irnarrow(t) ? 8 : iropw(t), Rax, Rcx);
+	sixconst(ACMP, irnarrow(t) ? 8 : iropw(t), Rax, 0);
 	ircondjump(S, i, AJNE, AJEQ);
 }
 
@@ -2033,13 +2385,10 @@ irbranch(IrSel *S, const IrInst *i)
 static void
 ircmpbranch(IrSel *S, const IrInst *c, const IrInst *br)
 {
-	IrType t;
 	IrSign sign;
 
-	t = irtemptype(S, c->a);
 	sign = c->pred == IR_EQ || c->pred == IR_NE ? IR_UNSIGNED : c->sign;
-	irldpair(S, c->a, sign, 1, c->b, sign, 1);
-	sixreg(ACMP, irnarrow(t) ? 8 : iropw(t), Rax, Rcx);
+	ircmpint(S, c, sign);
 	ircondjump(S, br, irjcc(c->pred, sign), irjcc(irnotpred(c->pred), sign));
 }
 
@@ -2508,13 +2857,15 @@ amd64_irfunc(const CompilationContext *c, const IrFunction *f)
 	IrSel S;
 	const IrBlock *b;
 	const IrInst *i;
-	long size, framesize, label;
+	long size, framesize, label, celllo, cellhi;
+	Inst *entry;
 	int k, nint, nflt, nstk, cls[2];
 	Inst *in;
 
 	setunit(c);
 	if(!amd64_irsupports(c, f))
 		fatal("native backend: IR for '%s' offered without support", f->name);
+	ir_optimize((IrFunction*)f, 64);
 	memset(&S, 0, sizeof S);
 	S.f = f;
 	S.toff = malloc((f->ntemps + 1) * sizeof S.toff[0]);
@@ -2526,6 +2877,7 @@ amd64_irfunc(const CompilationContext *c, const IrFunction *f)
 	iranalyze(&S);
 	irpromote(&S);
 	iralias(&S);
+	irchain(&S);
 	/* [RBP-size]: slots at their alignment, then one word per temporary
 	 * that is not rematerialized */
 	size = 0;
@@ -2535,9 +2887,10 @@ amd64_irfunc(const CompilationContext *c, const IrFunction *f)
 		S.soff[k] = -size;
 	}
 	size = (size + 7) & ~7L;
+	cellhi = -size;
 	for(k = 0; k < f->ntemps; k++) {
 		S.toff[k] = 0;
-		if(S.remat[k] != nil || S.chained[k] || S.alias[k])
+		if(S.remat[k] != nil || S.chained[k] || S.alias[k] || S.mode[k] != nil || S.absorbed[k])
 			continue;
 		if(f->temps[k] == IR_FX) {
 			size = (size + 16 + 15) & ~15L;
@@ -2547,6 +2900,7 @@ amd64_irfunc(const CompilationContext *c, const IrFunction *f)
 		size += 8;
 		S.toff[k] = -size;
 	}
+	celllo = -size;
 	size += 8;
 	S.scratch = -size;
 	size += 8;
@@ -2580,7 +2934,7 @@ amd64_irfunc(const CompilationContext *c, const IrFunction *f)
 			fatal("native backend: 'main' emitted more than once");
 		mainlabel = label;
 	}
-	sixlabel(label);
+	entry = sixlabel(label);
 	recordline(f->declline);
 	if(S.ismain && curtarget->caps.freestanding && curopts->stackset)
 		sixconst(AMOV, 8, Rsp, curopts->stacktop);	/* -mstack=ADDR */
@@ -2667,13 +3021,11 @@ amd64_irfunc(const CompilationContext *c, const IrFunction *f)
 		for(i = b->first; i != nil; i = i->next) {
 			if(i->line > 0)
 				recordline(i->line);
-			if(i->dst >= 0 && S.remat[i->dst] == i)
-				continue;	/* recomputed at each use */
-			if(i->dst >= 0 && i->op == IR_LOAD && S.alias[i->dst])
-				continue;	/* read from the slot's register */
-			if(i->op == IR_CMP && S.chained[i->dst] && i->next->op == IR_BRANCH) {
-				ircmpbranch(&S, i, i->next);
-				i = i->next;
+			if(irsilent(&S, i))
+				continue;
+			if(i->op == IR_CMP && S.chained[i->dst] && irnext(&S, i)->op == IR_BRANCH) {
+				ircmpbranch(&S, i, irnext(&S, i));
+				i = irnext(&S, i);
 				continue;
 			}
 			switch(i->op) {
@@ -2730,7 +3082,15 @@ amd64_irfunc(const CompilationContext *c, const IrFunction *f)
 		in = sixinst(ARET, 0);
 		USED(in);
 	}
+	/* RAX even in a void function: inline asm may have left a result */
+	if(!f->naked)
+		amd64_peep(entry, celllo, cellhi, f->retaggr != nil ?
+			SIX_GPR(Rax)|SIX_GPR(Rdx)|SIX_XMM(0)|SIX_XMM(1) : SIX_GPR(Rax)|SIX_XMM(0));
 	free(S.toff);
+	for(k = 0; k < f->ntemps; k++)
+		free(S.mode[k]);
+	free(S.mode);
+	free(S.absorbed);
 	free(S.remat);
 	free(S.chained);
 	free(S.slotreg);

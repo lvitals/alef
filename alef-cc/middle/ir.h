@@ -346,6 +346,15 @@ void ir_coalesce_copies(IrFunction *f);
  * (promote.c) */
 void ir_postincrement(IrFunction *f);
 
+/* Constants folded, common subexpressions of a block computed once, dead
+ * pure instructions dropped (opt.c); ptrbits is the pointer width. */
+void ir_optimize(IrFunction *f, int ptrbits);
+/* Direct calls of small functions replaced by their bodies, for the names
+ * body() has one (inline.c). */
+void ir_inline(IrFunction *f, const IrFunction *(*body)(const char *name));
+/* setjmp and the like: what a register holds may be older than memory. */
+int ir_returns_twice(const IrFunction *callee);
+
 /* Construction.  Names are copied.  Allocation failure aborts. */
 IrModule *ir_module_new(const char *name);
 void ir_module_free(IrModule *m);

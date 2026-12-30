@@ -43,7 +43,7 @@ O Z80 tensiona três suposições que o trabalho amd64 não tensionou: um caminh
 
 **Formato de saída e bring-up.** Uma imagem `.com` do CP/M não tem loader que escolha um ponto de entrada, então a imagem começa com um salto para `main` (ou, para uma imagem bare, o código `ld sp,<pilha>; jp main`). O `--format=bin` do linker grava código e depois dados sem padding, carregados a partir de `--org` (`0x100` para CP/M; `0` para bare metal). O emulador `tools/cpm/cpm` executa imagens CP/M (`-h`) e imagens bare (`-b[org]`).
 
-**Particularidades da tabela.** O Z80 não tem equivalente a ModRM; a maioria dos opcodes embute um ou dois campos de 3 bits de registrador ou número de bit diretamente num byte de opcode literal (`LD r,r'` é `01DDDSSS`). O formato de tabela ganhou o token `/f=N:W@S` para isso (Capítulo 8). Como dobras assim são fáceis de errar (por exemplo, dobrar o operando errado de `LD (nn),HL`), toda tabela é testada de ponta a ponta contra codificações conhecidas.
+**Particularidades da tabela.** O Z80 não tem equivalente a ModRM; a maioria dos opcodes embute um ou dois campos de 3 bits de registrador ou número de bit diretamente num byte de opcode literal (`LD r,r'` é `01DDDSSS`). As tabelas escrevem esse byte bit a bit, `01dddsss` (Capítulo 8). Como é fácil pôr um operando no lugar errado (por exemplo, o de `LD (nn),HL`), toda tabela é testada de ponta a ponta contra codificações conhecidas.
 
 **Resultados.** Os 145 programas nativos da suíte que fazem sentido num alvo bare/CP-M passam sob o emulador (um teste que inclui deliberadamente os headers de sistema reais do host é excluído por ser irrelevante para um binário bare-metal).
 

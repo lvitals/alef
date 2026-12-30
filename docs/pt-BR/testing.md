@@ -47,8 +47,9 @@ Verificações demoradas são alvos separados, nunca parte de `make test`:
 | `tests/syntax/` | toda produção da gramática | compila e executa |
 | `tests/native/` | programas do back-end nativo | `tests/native/expected/<nome>.exit` (status de saída) |
 | `tests/c99/` | recursos da linguagem C | o programa sai com status 0 |
-| `tests/c99-diag/`, `tests/native-diag/` | programas inválidos | o compilador deve recusá-los (sem travar) |
+| `tests/c99-diag/`, `tests/native-diag/`, `tests/cback-diag/` | programas inválidos | o compilador deve recusá-los (sem travar) |
 | `tests/asm/`, `tests/objmode/`, `tests/link/` | assembler, objetos, linker | por teste |
+| `tests/tab2c/` | tabelas com um erro cada (`bad/`), tabelas corretas (`good/`) | o diagnóstico da primeira linha; aceita |
 | `tests/bare/`, `tests/cpus/`, `tests/z80c/` | programas freestanding e da família Z80 | status de saída / saída no console do emulador |
 | `tests/conc/`, `tests/stress/` | concorrência | saída, e nenhuma corrida sob o TSan |
 | `tests/alef-libc/`, `tests/libm/`, `tests/posix/`, `tests/libc-c/` | a biblioteca C | valores de referência / status de saída |

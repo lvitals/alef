@@ -11,6 +11,8 @@
 
 .CPU r800 classes=i8080,z80,z80ix8,r800
 
+.CLASS r800
+
 ; ---- ASCII R800 (MSX turbo R) ----
 ; Unsigned multiplies:
 ;   MULUB A,r   ED C1+8r   HL = A * r      8x8, 14 T-states
@@ -20,9 +22,8 @@
 ; the hardware: only MULUB A,B/C/D/E and MULUW HL,BC/SP are here;
 ; MULUB A,H/L/A and MULUW HL,DE/HL are left out (the assembler refuses
 ; them, the code generator never uses them).
-.INSTR mulub a,b  ED C1 CLASS=r800
-.INSTR mulub a,c  ED C9 CLASS=r800
-.INSTR mulub a,d  ED D1 CLASS=r800
-.INSTR mulub a,e  ED D9 CLASS=r800
-.INSTR muluw hl,bc ED C3 CLASS=r800
-.INSTR muluw hl,sp ED F3 CLASS=r800
+.EACH v,n  b,000  c,001  d,010  e,011
+.INSTR mulub a, {v} = ED 11{n}001
+.END
+.INSTR muluw hl, bc = ED C3
+.INSTR muluw hl, sp = ED F3

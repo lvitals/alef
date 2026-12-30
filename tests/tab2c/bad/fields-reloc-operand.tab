@@ -1,0 +1,19 @@
+; expect: 19: error: 'imn@R_LO12': no operand is called 'imn'
+.ARCH f
+.ENDIAN     little
+.WORDSIZE   8
+.INSNALIGN  4
+.STACKALIGN 16
+.REDZONE    0
+.ELFMACHINE 0
+.ENCSTYLE   fields
+.REG x0 G 0 8
+.REG x1 G 1 8
+.ROLE rd    reg
+.ROLE rs1   reg
+.ROLE imm12 imm bits=12 label
+.ROLE imm10 imm bits=10
+.ROLE rel13 rel bits=13
+.RELOC R_LO12 size=4 pcrel=0
+.FORMAT I bits=32 layout=imm[11:0] rs1:5 funct3:3 rd:5 opcode:7
+.INSTR addi rd, rs1, imm:imm12 = I opcode=0010011 funct3=000 imn@R_LO12

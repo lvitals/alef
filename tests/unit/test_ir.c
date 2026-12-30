@@ -696,6 +696,138 @@ test_unit(void)
 	rejects(m, "@z is an alias of itself", "self alias");
 }
 
+/* How many instructions of kind op f has. */
+static int
+ops(const IrFunction *f, IrOp op)
+{
+	const IrBlock *b;
+	const IrInst *i;
+	int n;
+
+	n = 0;
+	for(b = f->blocks; b != NULL; b = b->next)
+		for(i = b->first; i != NULL; i = i->next)
+			n += i->op == op;
+	return n;
+}
+
+static void
+test_optimize(void)
+{
+	IrModule *m;
+	IrFunction *f;
+	IrBlock *b;
+	IrInst *last;
+	IrGlobal *g;
+	int p, s, k, x, y, a;
+
+	/* (p + 2*3) computed twice, 2*3 folded, (p + 6) * 1 and an unused / */
+	m = ir_module_new("opt");
+	f = ir_function_new(m, "f", IR_EXPORT, IR_I32, 0);
+	p = ir_param(f, IR_I32);
+	b = ir_block_new(f);
+	k = ir_binary(b, IR_MUL, IR_SIGNED, ir_const_int(b, IR_I32, 2), ir_const_int(b, IR_I32, 3));
+	x = ir_binary(b, IR_ADD, IR_SIGNED, p, k);
+	y = ir_binary(b, IR_ADD, IR_SIGNED, ir_const_int(b, IR_I32, 6), p);
+	y = ir_binary(b, IR_MUL, IR_SIGNED, y, ir_const_int(b, IR_I32, 1));
+	ir_binary(b, IR_DIV, IR_SIGNED, x, p);
+	ir_return(b, ir_binary(b, IR_XOR, IR_SIGNED, x, y));
+	ir_optimize(f, 64);
+	check(verifies(m), "optimized function verifies");
+	check(ops(f, IR_MUL) == 0 && ops(f, IR_ADD) == 1, "constants fold, the sum is computed once");
+	check(ops(f, IR_DIV) == 0 && ops(f, IR_CONST) == 1, "what nothing reads goes");
+	last = b->last;
+	check(last->op == IR_RETURN, "the terminator stays");
+	ir_module_free(m);
+
+	/* a signed shift of a constant, a trapping division */
+	m = ir_module_new("opt2");
+	f = ir_function_new(m, "f", IR_EXPORT, IR_I64, 0);
+	b = ir_block_new(f);
+	x = ir_binary(b, IR_SHR, IR_SIGNED, ir_const_int(b, IR_I64, (uint64_t)-64), ir_const_int(b, IR_I64, 3));
+	y = ir_binary(b, IR_DIV, IR_SIGNED, x, ir_const_int(b, IR_I64, 0));
+	ir_return(b, y);
+	ir_optimize(f, 64);
+	check(ops(f, IR_SHR) == 0 && b->first->imm == (uint64_t)-8, "a signed shift keeps the sign");
+	check(ops(f, IR_DIV) == 1, "a division by zero is left to trap");
+	ir_module_free(m);
+
+	/* a slot of this function against memory anything may write */
+	m = ir_module_new("opt3");
+	g = ir_global_new(m, "g", IR_EXPORT, 4, 4, NULL);
+	f = ir_function_new(m, "f", IR_EXPORT, IR_I32, 0);
+	p = ir_param(f, IR_I32);
+	s = ir_slot(f, 4, 4);
+	b = ir_block_new(f);
+	ir_store(b, p, ir_address_slot(b, s));
+	x = ir_load(b, IR_I32, ir_address_slot(b, s));
+	a = ir_address_global(b, g);
+	y = ir_binary(b, IR_ADD, IR_SIGNED, ir_load(b, IR_I32, a), ir_load(b, IR_I32, a));
+	ir_return(b, ir_binary(b, IR_ADD, IR_SIGNED, x, y));
+	ir_optimize(f, 64);
+	check(verifies(m), "optimized memory accesses verify");
+	check(ops(f, IR_STORE) == 0, "a private slot is its value");
+	check(ops(f, IR_LOAD) == 2, "loads of a global stay: it may be volatile");
+	ir_module_free(m);
+}
+
+static const IrFunction *callee;
+
+static const IrFunction *
+bodyof(const char *name)
+{
+	return strcmp(name, callee->name) == 0 ? callee : NULL;
+}
+
+static void
+test_inline(void)
+{
+	IrModule *lib, *m;
+	IrFunction *f, *g;
+	IrBlock *b, *yes, *no;
+	int x, y, args[2], k;
+
+	/* int max(int, int), of two results, called twice in one block */
+	lib = ir_module_new("lib");
+	callee = g = ir_function_new(lib, "max", IR_LOCAL, IR_I32, 0);
+	x = ir_param(g, IR_I32);
+	y = ir_param(g, IR_I32);
+	b = ir_block_new(g);
+	yes = ir_block_new(g);
+	no = ir_block_new(g);
+	ir_branch(b, ir_cmp(b, IR_GT, IR_SIGNED, IR_I32, x, y), yes, no);
+	ir_return(yes, x);
+	ir_return(no, y);
+	m = ir_module_new("main");
+	f = ir_function_new(m, "f", IR_EXPORT, IR_I32, 0);
+	args[0] = ir_param(f, IR_I32);
+	args[1] = ir_param(f, IR_I32);
+	b = ir_block_new(f);
+	g = ir_function_new(m, "max", IR_EXTERN, IR_I32, 0);
+	args[0] = ir_call(b, g, args, 2);
+	args[0] = ir_call(b, g, args, 2);
+	ir_return(b, args[0]);
+	ir_inline(f, bodyof);
+	check(verifies(m), "a function with inlined calls verifies");
+	check(ops(f, IR_CALL) == 0 && ops(f, IR_CMP) == 2, "both calls became the body");
+	check(f->nblocks == 7 && ops(f, IR_RETURN) == 1, "the body's returns became jumps");
+	k = 0;
+	for(b = f->blocks; b != NULL; b = b->next)
+		check(b->id == k++, "blocks are numbered in order");
+	ir_module_free(m);
+
+	/* the wrong number of arguments: the call stays */
+	m = ir_module_new("main2");
+	f = ir_function_new(m, "f", IR_EXPORT, IR_I32, 0);
+	args[0] = ir_param(f, IR_I32);
+	b = ir_block_new(f);
+	ir_return(b, ir_call(b, ir_function_new(m, "max", IR_EXTERN, IR_I32, 0), args, 1));
+	ir_inline(f, bodyof);
+	check(ops(f, IR_CALL) == 1, "a call that does not match is not inlined");
+	ir_module_free(m);
+	ir_module_free(lib);
+}
+
 int
 main(void)
 {
@@ -707,6 +839,8 @@ main(void)
 	test_aggregates();
 	test_rejections();
 	test_unit();
+	test_optimize();
+	test_inline();
 	printf("test_ir: %d checks, %d failed\n", checks, failures);
 	return failures != 0;
 }

@@ -64,102 +64,96 @@
 .ABI CALLEE_SAVED     s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11
 
 ; ---- relocations ----
-; R_RISCV_HI20 / R_RISCV_LO12_I map to this project's RelRiscvHi20 /
-; RelRiscvLo12I (objfmt/reloc.h) - absolute address split across a U-type
-; lui/auipc and a matching I-type addi/load. R_RISCV_JAL / R_RISCV_BRANCH
-; map to RelRiscvJal / RelRiscvBranch (PC-relative to insn start).
+; An absolute address is split across a U-type `lui` (HI20) and the I-type
+; instruction that adds or loads (LO12_I). A PC-relative one begins with
+; `auipc` (PCREL_HI20): the instruction right after it, on the same symbol,
+; has PCREL_LO12_I in place of LO12_I - the low half of the same distance.
 
 .RELOC R_RISCV_CALL_PLT size=8 pcrel=1
 .RELOC R_RISCV_BRANCH   size=4 pcrel=1
 .RELOC R_RISCV_JAL      size=4 pcrel=1
 .RELOC R_RISCV_HI20     size=4 pcrel=0
 .RELOC R_RISCV_LO12_I   size=4 pcrel=0
+.RELOC R_RISCV_PCREL_LO12_I size=4 pcrel=1
+.RELOC R_RISCV_PCREL_HI20   size=4 pcrel=1 next=R_RISCV_LO12_I:R_RISCV_PCREL_LO12_I
+
+; ---- operand roles ----
+; one flat register file, no classes to tell apart
+.ROLE rd     reg
+.ROLE rs1    reg
+.ROLE rs2    reg
+.ROLE imm12  imm   bits=12 label
+; lui's and auipc's number is the field itself, the top 20 bits
+.ROLE imm20  imm   bits=20 label unsigned
+.ROLE shamt6 count bits=6
+.ROLE rel13  rel   bits=13
+.ROLE rel21  rel   bits=21
 
 .CLASS base=0x1
 
 ; ---- base instruction formats (RV spec, fixed, MSB-first) ----
+; imm[12|10:5]: the bits of the immediate each field holds, as in the
+; manual's own tables. SH is the I format of the 64-bit shifts, whose top 6
+; bits tell srai from srli.
 
-.FORMAT R bits=32 layout=funct7:7 rs2:5 rs1:5 funct3:3 rd:5 opcode:7
-.FORMAT I bits=32 layout=imm:12 rs1:5 funct3:3 rd:5 opcode:7
-.FORMAT S bits=32 layout=imm_hi:7 rs2:5 rs1:5 funct3:3 imm_lo:5 opcode:7
-.FORMAT B bits=32 layout=imm_hi:7 rs2:5 rs1:5 funct3:3 imm_lo:5 opcode:7
-.FORMAT U bits=32 layout=imm:20 rd:5 opcode:7
-.FORMAT J bits=32 layout=imm:20 rd:5 opcode:7
+.FORMAT R  bits=32 layout=funct7:7 rs2:5 rs1:5 funct3:3 rd:5 opcode:7
+.FORMAT I  bits=32 layout=imm[11:0] rs1:5 funct3:3 rd:5 opcode:7
+.FORMAT SH bits=32 layout=funct6:6 shamt:6 rs1:5 funct3:3 rd:5 opcode:7
+.FORMAT S  bits=32 layout=imm[11:5] rs2:5 rs1:5 funct3:3 imm[4:0] opcode:7
+.FORMAT B  bits=32 layout=imm[12|10:5] rs2:5 rs1:5 funct3:3 imm[4:1|11] opcode:7
+.FORMAT U  bits=32 layout=imm[19:0] rd:5 opcode:7
+.FORMAT J  bits=32 layout=imm[20|10:1|11|19:12] rd:5 opcode:7
 
 ; ---- instructions ----
 
-.INSTR addi rd,rs1,imm12 FORMAT=I opcode=0010011 funct3=000 rd=%1 rs1=%2 imm=%3
-.INSTR add  rd,rs1,rs2   FORMAT=R opcode=0110011 funct3=000 funct7=0000000 rd=%1 rs1=%2 rs2=%3
-.INSTR sub  rd,rs1,rs2   FORMAT=R opcode=0110011 funct3=000 funct7=0100000 rd=%1 rs1=%2 rs2=%3
-.INSTR and  rd,rs1,rs2   FORMAT=R opcode=0110011 funct3=111 funct7=0000000 rd=%1 rs1=%2 rs2=%3
-.INSTR or   rd,rs1,rs2   FORMAT=R opcode=0110011 funct3=110 funct7=0000000 rd=%1 rs1=%2 rs2=%3
-.INSTR xor  rd,rs1,rs2   FORMAT=R opcode=0110011 funct3=100 funct7=0000000 rd=%1 rs1=%2 rs2=%3
-.INSTR mul  rd,rs1,rs2   FORMAT=R opcode=0110011 funct3=000 funct7=0000001 rd=%1 rs1=%2 rs2=%3
-.INSTR div  rd,rs1,rs2   FORMAT=R opcode=0110011 funct3=100 funct7=0000001 rd=%1 rs1=%2 rs2=%3
-; divu/rem/remu: RV64I's M-extension has all four in this same R-type
-; family (funct7=0000001, same as mul/div above) - divu (funct3=101)
-; and remu (funct3=111) are genuinely different opcodes from div/rem,
-; not a signedness FLAG on the same one, real evidence: tests/native/
-; unsigned_div.l's own `unsigned long` divide - `div` alone reads an
-; all-ones bit pattern (~0UL) as -1 and divides SIGNED, giving the
-; wrong (tiny/negative) quotient; rem (funct3=110) is the real RV64I
-; modulo opcode, `%` in source (tests/native/divmod.l).
-.INSTR divu rd,rs1,rs2   FORMAT=R opcode=0110011 funct3=101 funct7=0000001 rd=%1 rs1=%2 rs2=%3
-.INSTR rem  rd,rs1,rs2   FORMAT=R opcode=0110011 funct3=110 funct7=0000001 rd=%1 rs1=%2 rs2=%3
-.INSTR remu rd,rs1,rs2   FORMAT=R opcode=0110011 funct3=111 funct7=0000001 rd=%1 rs1=%2 rs2=%3
-; sll/srl/sra: register-register shift. slli/srli/srai: immediate
-; forms (I-type, shift amount in imm[5:0] for RV64) - needed once a
-; backend materializes a wide constant with `slli` rather than loading
-; the shift count into a second register.
-.INSTR sll  rd,rs1,rs2   FORMAT=R opcode=0110011 funct3=001 funct7=0000000 rd=%1 rs1=%2 rs2=%3
-.INSTR srl  rd,rs1,rs2   FORMAT=R opcode=0110011 funct3=101 funct7=0000000 rd=%1 rs1=%2 rs2=%3
-.INSTR sra  rd,rs1,rs2   FORMAT=R opcode=0110011 funct3=101 funct7=0100000 rd=%1 rs1=%2 rs2=%3
-.INSTR slli rd,rs1,imm12 FORMAT=I opcode=0010011 funct3=001 rd=%1 rs1=%2 imm=%3
-.INSTR srli rd,rs1,imm12 FORMAT=I opcode=0010011 funct3=101 rd=%1 rs1=%2 imm=%3
-.INSTR srai rd,rs1,imm12 FORMAT=I opcode=0010011 funct3=101 rd=%1 rs1=%2 imm=%3
+.EACH op,f3,f7  add,000,0000000  sub,000,0100000  and,111,0000000  or,110,0000000  xor,100,0000000
+.INSTR {op} rd, rs1, rs2 = R opcode=0110011 funct3={f3} funct7={f7}
+.END
 
-; Logic immediates - wide-constant materialization and masking.
-.INSTR andi rd,rs1,imm12 FORMAT=I opcode=0010011 funct3=111 rd=%1 rs1=%2 imm=%3
-.INSTR ori  rd,rs1,imm12 FORMAT=I opcode=0010011 funct3=110 rd=%1 rs1=%2 imm=%3
-.INSTR xori rd,rs1,imm12 FORMAT=I opcode=0010011 funct3=100 rd=%1 rs1=%2 imm=%3
+; The M extension. div and rem are signed; divu and remu are other opcodes,
+; not a flag: `div` alone reads ~0UL as -1 (tests/native/unsigned_div.l).
+.EACH op,f3  mul,000  div,100  divu,101  rem,110  remu,111
+.INSTR {op} rd, rs1, rs2 = R opcode=0110011 funct3={f3} funct7=0000001
+.END
 
-; Subword / word loads and stores (RV64I). Locals still live in 8-byte
-; frame slots (ld/sd), but globals and typed *p need the real width.
-.INSTR lb  rd,rs1,imm12 FORMAT=I opcode=0000011 funct3=000 rd=%1 rs1=%2 imm=%3
-.INSTR lh  rd,rs1,imm12 FORMAT=I opcode=0000011 funct3=001 rd=%1 rs1=%2 imm=%3
-.INSTR lw  rd,rs1,imm12 FORMAT=I opcode=0000011 funct3=010 rd=%1 rs1=%2 imm=%3
-.INSTR ld  rd,rs1,imm12 FORMAT=I opcode=0000011 funct3=011 rd=%1 rs1=%2 imm=%3
-.INSTR lbu rd,rs1,imm12 FORMAT=I opcode=0000011 funct3=100 rd=%1 rs1=%2 imm=%3
-.INSTR lhu rd,rs1,imm12 FORMAT=I opcode=0000011 funct3=101 rd=%1 rs1=%2 imm=%3
-.INSTR lwu rd,rs1,imm12 FORMAT=I opcode=0000011 funct3=110 rd=%1 rs1=%2 imm=%3
-.INSTR sb  rs1,rs2,imm12 FORMAT=S opcode=0100011 funct3=000 rs1=%1 rs2=%2 imm_hi=%3 imm_lo=%3
-.INSTR sh  rs1,rs2,imm12 FORMAT=S opcode=0100011 funct3=001 rs1=%1 rs2=%2 imm_hi=%3 imm_lo=%3
-.INSTR sw  rs1,rs2,imm12 FORMAT=S opcode=0100011 funct3=010 rs1=%1 rs2=%2 imm_hi=%3 imm_lo=%3
-.INSTR sd  rs1,rs2,imm12 FORMAT=S opcode=0100011 funct3=011 rs1=%1 rs2=%2 imm_hi=%3 imm_lo=%3
+; Shifts by a register, and by a constant of 0 to 63.
+.EACH op,f3,f7  sll,001,0000000  srl,101,0000000  sra,101,0100000
+.INSTR {op} rd, rs1, rs2 = R opcode=0110011 funct3={f3} funct7={f7}
+.END
+.EACH op,f3,f6  slli,001,000000  srli,101,000000  srai,101,010000
+.INSTR {op} rd, rs1, shamt:shamt6 = SH opcode=0010011 funct3={f3} funct6={f6}
+.END
 
-.INSTR jal  rd,rel21    FORMAT=J opcode=1101111 rd=%1 imm=%2
-.INSTR jalr rd,rs1,imm12 FORMAT=I opcode=1100111 funct3=000 rd=%1 rs1=%2 imm=%3
+.EACH op,f3  addi,000  andi,111  ori,110  xori,100
+.INSTR {op} rd, rs1, imm:imm12 = I opcode=0010011 funct3={f3} imm@R_RISCV_LO12_I
+.END
 
-.INSTR beq rs1,rs2,rel13 FORMAT=B opcode=1100011 funct3=000 rs1=%1 rs2=%2 imm_hi=%3 imm_lo=%3
-.INSTR bne rs1,rs2,rel13 FORMAT=B opcode=1100011 funct3=001 rs1=%1 rs2=%2 imm_hi=%3 imm_lo=%3
-.INSTR blt rs1,rs2,rel13 FORMAT=B opcode=1100011 funct3=100 rs1=%1 rs2=%2 imm_hi=%3 imm_lo=%3
-.INSTR bge rs1,rs2,rel13 FORMAT=B opcode=1100011 funct3=101 rs1=%1 rs2=%2 imm_hi=%3 imm_lo=%3
-; bltu/bgeu: RV64I's own UNSIGNED branches (funct3=110/111 - same B
-; format, same opcode, only funct3 differs from blt/bge's signed
-; 100/101) - real evidence: tests/native/unsigned_cmp.l's own `uint`
-; comparison (`a >= b` after type.c's own OGEQ->OHIS rewrite for
-; unsigned operands) has no correct lowering without these; blt/bge
-; alone would compare the bit pattern as SIGNED, silently wrong for
-; exactly the large-unsigned-value case that test exists to catch.
-; bgtu/bleu are not real RV64I opcodes (same as bgt/ble's own
-; absence above) - alef-cc/arch/riscv64/native.c's own jumpfalse()
-; synthesizes them the same way it already does for the signed case,
-; by swapping rs1/rs2 on bltu/bgeu.
-.INSTR bltu rs1,rs2,rel13 FORMAT=B opcode=1100011 funct3=110 rs1=%1 rs2=%2 imm_hi=%3 imm_lo=%3
-.INSTR bgeu rs1,rs2,rel13 FORMAT=B opcode=1100011 funct3=111 rs1=%1 rs2=%2 imm_hi=%3 imm_lo=%3
+; Loads and stores. Locals live in 8-byte frame slots (ld/sd); globals and
+; typed *p need the real width.
+.EACH op,f3  lb,000  lh,001  lw,010  ld,011  lbu,100  lhu,101  lwu,110
+.INSTR {op} rd, rs1, imm:imm12 = I opcode=0000011 funct3={f3} imm@R_RISCV_LO12_I
+.END
+.EACH op,f3  sb,000  sh,001  sw,010  sd,011
+.INSTR {op} rs1, rs2, imm:imm12 = S opcode=0100011 funct3={f3}
+.END
 
-.INSTR lui   rd,imm20 FORMAT=U opcode=0110111 rd=%1 imm=%2
-.INSTR auipc rd,imm20 FORMAT=U opcode=0010111 rd=%1 imm=%2
+.INSTR jal  rd, imm:rel21      = J opcode=1101111 imm@R_RISCV_JAL
+.INSTR jalr rd, rs1, imm:imm12 = I opcode=1100111 funct3=000 imm@R_RISCV_LO12_I
 
-.INSTR ecall "" FORMAT=I opcode=1110011 funct3=000 rd=00000 rs1=00000 imm=000000000000
-.INSTR ebreak "" FORMAT=I opcode=1110011 funct3=000 rd=00000 rs1=00000 imm=000000000001
+; bltu/bgeu compare unsigned (tests/native/unsigned_cmp.l). bgt, ble, bgtu
+; and bleu do not exist: the back-end swaps rs1 and rs2 (jumpfalse() in
+; alef-cc/backend/riscv64/native.c).
+.EACH op,f3  beq,000  bne,001  blt,100  bge,101  bltu,110  bgeu,111
+.INSTR {op} rs1, rs2, imm:rel13 = B opcode=1100011 funct3={f3} imm@R_RISCV_BRANCH
+.END
+
+; A branch out of its 4 KiB: the opposite one over a jal, which reaches 1 MiB.
+.EACH branch,opposite  beq,bne  bne,beq  blt,bge  bge,blt  bltu,bgeu  bgeu,bltu
+.FAR {branch} {opposite} jal zero
+.END
+
+.INSTR lui   rd, imm:imm20 = U opcode=0110111 imm@R_RISCV_HI20
+.INSTR auipc rd, imm:imm20 = U opcode=0010111 imm@R_RISCV_PCREL_HI20
+
+.INSTR ecall  = I opcode=1110011 funct3=000 rd=00000 rs1=00000 imm=000000000000
+.INSTR ebreak = I opcode=1110011 funct3=000 rd=00000 rs1=00000 imm=000000000001

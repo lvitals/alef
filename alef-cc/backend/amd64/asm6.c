@@ -47,8 +47,10 @@ outsidemem(Adres *m)
 static unsigned long long
 gpuse(Adres *a)
 {
-	if(a->type == Dreg || a->type == Dmem)
+	if(a->type == Dreg)
 		return SIX_GPR(a->reg);
+	if(a->type == Dmem)
+		return SIX_GPR(a->reg) | (a->scale ? SIX_GPR(a->index) : 0);
 	return 0;
 }
 
@@ -64,6 +66,56 @@ iscondjump(int op)
 	return op >= AJEQ && op <= AJHIS;
 }
 
+void
+six_usedef(Inst *in, unsigned long long *usep, unsigned long long *defp)
+{
+	unsigned long long use, def, callergp, callerx, callargs;
+
+	callergp = SIX_SYSV_CALLER_GP;
+	callerx = SIX_SYSV_CALLER_XMM;
+	callargs = SIX_GPR(Rax)|SIX_GPR(Rdi)|SIX_GPR(Rsi)|SIX_GPR(Rdx)|
+		SIX_GPR(Rcx)|SIX_GPR(R8)|SIX_GPR(R9)|callerx;
+	use = def = 0;
+	if(in->dst.type == Dmem) use |= gpuse(&in->dst);
+	if(in->src.type == Dmem) use |= gpuse(&in->src);
+	switch(in->op){
+	case AMOV: use |= gpuse(&in->src); if(in->dst.type==Dreg) def |= SIX_GPR(in->dst.reg); break;
+	case ALEA: case ALEAPC: use |= in->op==ALEA ? gpuse(&in->src) : 0; def |= SIX_GPR(in->dst.reg); break;
+	case AMOVSXD: case AMOVZXB: case AMOVZXW: case AMOVSXB: case AMOVSXW:
+		use |= gpuse(&in->src); def |= SIX_GPR(in->dst.reg); break;
+	case AXOR:
+		if(in->width >= 4 && in->src.type == Dreg && in->src.reg == in->dst.reg) {
+			def |= SIX_GPR(in->dst.reg);	/* zero, whatever it held */
+			break;
+		}
+		/* fall through */
+	case AADD: case ASUB: case AIMUL: case AAND: case AOR: case ASUBI:
+		use |= gpuse(&in->dst)|gpuse(&in->src); if(in->dst.type==Dreg) def |= SIX_GPR(in->dst.reg); break;
+	case ACMP: use |= gpuse(&in->dst)|gpuse(&in->src); break;
+	case ACWD: use |= SIX_GPR(Rax); def |= SIX_GPR(Rdx); break;
+	case AIDIV: case ADIV: use |= SIX_GPR(Rax)|SIX_GPR(Rdx)|gpuse(&in->dst); def |= SIX_GPR(Rax)|SIX_GPR(Rdx); break;
+	case ASHL: case ASHR: case ASAR: use |= gpuse(&in->dst)|(in->src.type == Dconst ? 0 : SIX_GPR(Rcx)); def |= gpuse(&in->dst); break;
+	case APUSH: use |= gpuse(&in->dst)|SIX_GPR(Rsp); def |= SIX_GPR(Rsp); break;
+	case APOP: use |= SIX_GPR(Rsp); def |= SIX_GPR(Rsp)|gpuse(&in->dst); break;
+	case AJMP: use |= in->calluse; break;
+	case AJMPR: use |= gpuse(&in->dst)|in->calluse; break;
+	case ACALLR: use |= gpuse(&in->dst); /* fall through */
+	case ACALL: use |= SIX_GPR(Rsp)|(in->calluse ? in->calluse : callargs); def |= callergp|callerx; break;
+	case ARET: use |= SIX_GPR(Rax)|SIX_GPR(Rdx)|SIX_GPR(Rsp)|SIX_XMM(0)|SIX_XMM(1); break;
+	case ASYSCALL: use |= SIX_GPR(Rax)|SIX_GPR(Rdi)|SIX_GPR(Rsi)|SIX_GPR(Rdx)|SIX_GPR(R10)|SIX_GPR(R8)|SIX_GPR(R9); def |= SIX_GPR(Rax)|SIX_GPR(Rcx)|SIX_GPR(R11); break;
+	case ARAW: use |= (1ULL<<24)-1; break;
+	case AMOVSD: use |= xuse(&in->src); if(in->dst.type==Dreg) def |= SIX_XMM(in->dst.reg); break;
+	case AADDSD: case ASUBSD: case AXORPD: case AMULSD: case ADIVSD:
+	case AUCOMISD: case ACVTSS2SD: case ACVTSD2SS:
+		use |= xuse(&in->dst)|xuse(&in->src); if(in->op!=AUCOMISD) def |= SIX_XMM(in->dst.reg); break;
+	case ACVTSI2SD: case ACVTSI2SS: use |= gpuse(&in->src); def |= SIX_XMM(in->dst.reg); break;
+	case ACVTTSD2SI: case ACVTTSS2SI: use |= xuse(&in->src); def |= SIX_GPR(in->dst.reg); break;
+	default: break;
+	}
+	*usep = use;
+	*defp = def;
+}
+
 /*
  * Backward physical-register liveness over the Six CFG. Calls fall through
  * and kill the SysV caller-saved files; direct jumps follow their label and
@@ -73,7 +125,7 @@ int
 six_liveness(Inst *first)
 {
 	Inst *in, **v, **label;
-	unsigned long long use, def, out, nin, callergp, callerx, callargs;
+	unsigned long long out, nin;
 	int i, n, changed;
 
 	n = 0;
@@ -92,43 +144,9 @@ six_liveness(Inst *first)
 			label[in->dst.ival] = in;
 		in->use = in->def = in->livein = in->liveout = 0;
 	}
-	callergp = SIX_SYSV_CALLER_GP;
-	callerx = SIX_SYSV_CALLER_XMM;
-	callargs = SIX_GPR(Rax)|SIX_GPR(Rdi)|SIX_GPR(Rsi)|SIX_GPR(Rdx)|
-		SIX_GPR(Rcx)|SIX_GPR(R8)|SIX_GPR(R9)|callerx;
 	for(i = 0; i < n; i++){
-		in = v[i]; use = def = 0;
-		if(in->dst.type == Dmem) use |= SIX_GPR(in->dst.reg);
-		if(in->src.type == Dmem) use |= SIX_GPR(in->src.reg);
-		switch(in->op){
-		case AMOV: use |= gpuse(&in->src); if(in->dst.type==Dreg) def |= SIX_GPR(in->dst.reg); break;
-		case ALEA: case ALEAPC: use |= in->op==ALEA ? gpuse(&in->src) : 0; def |= SIX_GPR(in->dst.reg); break;
-		case AMOVSXD: case AMOVZXB: case AMOVZXW: case AMOVSXB: case AMOVSXW:
-			use |= gpuse(&in->src); def |= SIX_GPR(in->dst.reg); break;
-		case AADD: case ASUB: case AIMUL: case AAND: case AOR: case AXOR: case ASUBI:
-			use |= gpuse(&in->dst)|gpuse(&in->src); if(in->dst.type==Dreg) def |= SIX_GPR(in->dst.reg); break;
-		case ACMP: use |= gpuse(&in->dst)|gpuse(&in->src); break;
-		case ACWD: use |= SIX_GPR(Rax); def |= SIX_GPR(Rdx); break;
-		case AIDIV: case ADIV: use |= SIX_GPR(Rax)|SIX_GPR(Rdx)|gpuse(&in->dst); def |= SIX_GPR(Rax)|SIX_GPR(Rdx); break;
-		case ASHL: case ASHR: case ASAR: use |= gpuse(&in->dst)|SIX_GPR(Rcx); def |= gpuse(&in->dst); break;
-		case APUSH: use |= gpuse(&in->dst)|SIX_GPR(Rsp); def |= SIX_GPR(Rsp); break;
-		case APOP: use |= SIX_GPR(Rsp); def |= SIX_GPR(Rsp)|gpuse(&in->dst); break;
-		case AJMP: use |= in->calluse; break;
-		case AJMPR: use |= gpuse(&in->dst)|in->calluse; break;
-		case ACALLR: use |= gpuse(&in->dst); /* fall through */
-		case ACALL: use |= SIX_GPR(Rsp)|(in->calluse ? in->calluse : callargs); def |= callergp|callerx; break;
-		case ARET: use |= SIX_GPR(Rax)|SIX_GPR(Rdx)|SIX_GPR(Rsp)|SIX_XMM(0)|SIX_XMM(1); break;
-		case ASYSCALL: use |= SIX_GPR(Rax)|SIX_GPR(Rdi)|SIX_GPR(Rsi)|SIX_GPR(Rdx)|SIX_GPR(R10)|SIX_GPR(R8)|SIX_GPR(R9); def |= SIX_GPR(Rax)|SIX_GPR(Rcx)|SIX_GPR(R11); break;
-		case ARAW: use |= (1ULL<<24)-1; break;
-		case AMOVSD: use |= xuse(&in->src); if(in->dst.type==Dreg) def |= SIX_XMM(in->dst.reg); break;
-		case AADDSD: case ASUBSD: case AXORPD: case AMULSD: case ADIVSD:
-		case AUCOMISD: case ACVTSS2SD: case ACVTSD2SS:
-			use |= xuse(&in->dst)|xuse(&in->src); if(in->op!=AUCOMISD) def |= SIX_XMM(in->dst.reg); break;
-		case ACVTSI2SD: case ACVTSI2SS: use |= gpuse(&in->src); def |= SIX_XMM(in->dst.reg); break;
-		case ACVTTSD2SI: case ACVTTSS2SI: use |= xuse(&in->src); def |= SIX_GPR(in->dst.reg); break;
-		default: break;
-		}
-		in->use = use; in->def = def;
+		in = v[i];
+		six_usedef(in, &in->use, &in->def);
 	}
 	do{
 		changed = 0;
@@ -162,7 +180,7 @@ enum
 	 * the movabs form was added below, one byte short of what
 	 * encinst() could now actually write into `tmp[Maxinst]` (this
 	 * file's own six_encode(), further down). */
-	Maxinst		= 10,
+	Maxinst		= 16,
 	/* Maxlabels is six.h's own now - shared with six_encode()'s outlabeloff[] out-param */
 };
 
@@ -170,6 +188,13 @@ static int
 rex(int w, int rext, int bext)
 {
 	return 0x40 | (w?8:0) | (rext?4:0) | (bext?1:0);
+}
+
+/* The REX.X bit of a memory operand's index. */
+static int
+rexx(Adres *m)
+{
+	return m->scale != 0 && m->index >= R8 ? 2 : 0;
 }
 
 /* The byte-register codes 4..7 are SPL/BPL/SIL/DIL only with ANY REX
@@ -194,6 +219,15 @@ static int
 modrm(int mod, int reg, int rm)
 {
 	return (mod<<6) | ((reg&7)<<3) | (rm&7);
+}
+
+/* The bytes a [base+index*scale+disp32] operand needs beyond ModRM and
+ * the displacement: a SIB byte for an index, or for a base whose code
+ * ModRM reads as "SIB follows" (rsp, r12). */
+static int
+siblen(Adres *m)
+{
+	return m->scale != 0 || (m->reg&7) == Rsp;
 }
 
 static void
@@ -272,6 +306,23 @@ encregreg(unsigned char *p, int opcode, int width, int dst, int src)
 	return n;
 }
 
+/* ModRM, SIB when needed, and disp32 of [base+index*scale+disp]. */
+static int
+putmem(unsigned char *p, int reg, Adres *m)
+{
+	int n, ss;
+
+	n = 0;
+	if(siblen(m)) {
+		ss = m->scale == 8 ? 3 : m->scale == 4 ? 2 : m->scale == 2 ? 1 : 0;
+		p[n++] = modrm(2, reg, 4);
+		p[n++] = (ss<<6) | ((m->scale ? m->index&7 : 4)<<3) | (m->reg&7);
+	} else
+		p[n++] = modrm(2, reg, m->reg);
+	putimm32(p+n, m->ival);
+	return n+4;
+}
+
 /*
  * mov reg, [base+disp] (load, opcode 0x8b) or mov [base+disp], reg
  * (store, opcode 0x89) - always mod=10 (disp32), even for a
@@ -283,19 +334,10 @@ encregreg(unsigned char *p, int opcode, int width, int dst, int src)
  * variable's own stack slot) until gen_expr()'s own OIND case
  * (select.c - a real pointer dereference, `*p`) started passing
  * whatever register the pointer value itself was computed into.
- *
- * NOT handled: `base` being Rsp or R12 (both encode to 4 in the low 3
- * ModRM/SIB bits, regardless of mod) - mod=10/rm=100 always means "SIB
- * byte follows", a real, different encoding this function doesn't
- * emit. Not reachable today: every pointer value select.c ever passes
- * as a base register comes from gen_expr()'s own `scratch[]`
- * (Rax/Rcx/Rdx/Rbx), never Rsp/R12 - documented here rather than
- * guarded at runtime because changing that invariant is a real,
- * deliberate code change to this file, not something that could
- * happen by accident.
+ * An index, or Rsp/R12 as the base, takes a SIB byte (putmem()).
  */
 static int
-encmem(unsigned char *p, int opcode, int width, int reg, int base, long disp)
+encmem(unsigned char *p, int opcode, int width, int reg, Adres *m)
 {
 	int n;
 
@@ -304,13 +346,11 @@ encmem(unsigned char *p, int opcode, int width, int reg, int base, long disp)
 		p[n++] = 0x66;	/* see encregreg()'s own note on this byte */
 	if(width == 1)
 		opcode--;	/* see encregreg()'s own note on this pattern */
-	if(rexneeded(width == 8, reg >= R8, 0, base >= R8,
+	if(rexneeded(width == 8, reg >= R8, rexx(m), m->reg >= R8,
 	    width == 1 && byterex(reg)))
-		p[n++] = rex(width==8, reg>=R8, base>=R8);
+		p[n++] = rex(width==8, reg>=R8, m->reg>=R8) | rexx(m);
 	p[n++] = opcode;
-	p[n++] = modrm(2, reg, base);
-	putimm32(p+n, disp);
-	return n+4;
+	return n + putmem(p+n, reg, m);
 }
 
 /*
@@ -384,20 +424,18 @@ encsseregreg(unsigned char *p, int prefix, int opcode2, int rexw, int reg, int r
 }
 
 static int
-encssemem(unsigned char *p, int prefix, int opcode2, int rexw, int reg, int base, long disp)
+encssemem(unsigned char *p, int prefix, int opcode2, int rexw, int reg, Adres *m)
 {
 	int n;
 
 	n = 0;
 	if(prefix)
 		p[n++] = prefix;
-	if(rexw || reg>=R8 || base>=R8)
-		p[n++] = rex(rexw, reg>=R8, base>=R8);
+	if(rexw || reg>=R8 || m->reg>=R8 || rexx(m))
+		p[n++] = rex(rexw, reg>=R8, m->reg>=R8) | rexx(m);
 	p[n++] = 0x0f;
 	p[n++] = opcode2;
-	p[n++] = modrm(2, reg, base);
-	putimm32(p+n, disp);
-	return n+4;
+	return n + putmem(p+n, reg, m);
 }
 
 static int
@@ -456,7 +494,7 @@ instlen(Inst *in)
 		m = (in->op == AFLD || in->op == AFILD) ? &in->src : &in->dst;
 		if(m->type == Dabs)
 			return ripsym(m) ? 6 : 7;	/* opcode + modrm [+ SIB] + disp32 */
-		return 6 + (m->reg >= R8 ? 1 : 0);	/* [REX.B] opcode + modrm + disp32 */
+		return 6 + (m->reg >= R8 || rexx(m) ? 1 : 0) + siblen(m);	/* [REX] opcode + modrm [+ SIB] + disp32 */
 	case AMOV:
 		/* MOV to the identical register is a no-op for byte, word and
 		 * qword widths. A dword self-move is NOT removable: writing a
@@ -471,10 +509,11 @@ instlen(Inst *in)
 			return (in->width==2?1:0) + (in->width==8 || (in->dst.type==Dabs?in->src.reg:in->dst.reg)>=R8 || (in->width==1 && byterex(in->dst.type==Dabs?in->src.reg:in->dst.reg)) ? 1 : 0) + 3 + 4
 				- (ripsym(&in->dst) || ripsym(&in->src));
 		if(in->dst.type == Dmem || in->src.type == Dmem){
-			int data, base;
+			int data;
+
 			data = in->dst.type == Dmem ? in->src.reg : in->dst.reg;
-			base = in->dst.type == Dmem ? in->dst.reg : in->src.reg;
-			return (in->width==2?1:0) + (in->width==8 || data>=R8 || base>=R8 || (in->width==1 && byterex(data)) ? 1 : 0) + 2 + 4;
+			m = in->dst.type == Dmem ? &in->dst : &in->src;
+			return (in->width==2?1:0) + (in->width==8 || data>=R8 || m->reg>=R8 || rexx(m) || (in->width==1 && byterex(data)) ? 1 : 0) + 2 + siblen(m) + 4;
 		}
 		if(in->src.type == Dconst){
 			if(in->width == 8){
@@ -507,7 +546,7 @@ instlen(Inst *in)
 		}
 		return (in->width==2?1:0) + (in->width==8 || in->dst.reg>=R8 || in->src.reg>=R8 || (in->width==1 && (byterex(in->dst.reg)||byterex(in->src.reg))) ? 1 : 0) + 2;
 	case ALEA:
-		return (in->width==8 || in->dst.reg>=R8 || in->src.reg>=R8 ? 1 : 0) + 2 + 4;
+		return (in->width==8 || in->dst.reg>=R8 || in->src.reg>=R8 || rexx(&in->src) ? 1 : 0) + 2 + siblen(&in->src) + 4;
 	case AMOVSXD:
 		return 1 + 2;	/* REX.W always set - always emitted, no conditional */
 	case AMOVZXB:
@@ -521,8 +560,12 @@ instlen(Inst *in)
 	case AAND:
 	case AOR:
 	case AXOR:
+		if(in->src.type == Dconst)	/* [REX] 81 /n imm32 */
+			return (in->width==8 || in->dst.reg>=R8 ? 1 : 0) + 2 + 4;
 		return (in->width==2?1:0) + (in->width==8 || in->dst.reg>=R8 || in->src.reg>=R8 || (in->width==1 && (byterex(in->dst.reg)||byterex(in->src.reg))) ? 1 : 0) + 2;
 	case AIMUL:
+		if(in->src.type == Dconst)	/* [REX] 69 /r imm32 */
+			return (in->width==8 || in->dst.reg>=R8 ? 1 : 0) + 2 + 4;
 		return (in->width==2?1:0) + (in->width==8 || in->dst.reg>=R8 || in->src.reg>=R8 ? 1 : 0) + 3;
 	case ACWD:
 		return (in->width==2?1:0) + (in->width==8 ? 1 : 0) + 1;
@@ -532,7 +575,8 @@ instlen(Inst *in)
 	case ASHL:
 	case ASHR:
 	case ASAR:
-		return (in->width==2?1:0) + (in->width==8 || in->dst.reg>=R8 ? 1 : 0) + 2;
+		return (in->width==2?1:0) + (in->width==8 || in->dst.reg>=R8 ? 1 : 0) + 2
+			+ (in->src.type == Dconst);	/* D3 /n, or C1 /n imm8 */
 	case ASUBI:
 		/* SUB r/m, imm32: optional REX + opcode + ModRM + 4-byte immediate. */
 		return (in->width==8 || in->dst.reg>=R8 ? 1 : 0) +
@@ -574,8 +618,8 @@ instlen(Inst *in)
 		if(in->dst.type == Dabs || in->src.type == Dabs)
 			return ripsym(&in->dst) || ripsym(&in->src) ? 8 : 9;
 		if(in->dst.type == Dmem || in->src.type == Dmem){
-			int basereg = in->dst.type==Dmem ? in->dst.reg : in->src.reg;
-			return 8 + (basereg>=R8 ? 1 : 0);
+			m = in->dst.type == Dmem ? &in->dst : &in->src;
+			return 8 + (m->reg>=R8 || rexx(m) ? 1 : 0) + siblen(m);
 		}
 		return 4;
 	case AUCOMISD:
@@ -711,11 +755,29 @@ encx87mem(unsigned char *p, int opcode, int digit, Adres *m)
 		putimm32(p+n, m->ival);
 		return n+4;
 	}
-	if(m->reg >= R8)
-		p[n++] = rex(0, 0, 1);
+	if(m->reg >= R8 || rexx(m))
+		p[n++] = rex(0, 0, m->reg >= R8) | rexx(m);
 	p[n++] = opcode;
-	p[n++] = modrm(2, digit, m->reg);
-	putimm32(p+n, m->ival);
+	return n + putmem(p+n, digit, m);
+}
+
+/* add/sub/and/or/xor/cmp: `opcode` r/m, r - or 81 /digit with a
+ * sign-extended imm32 */
+static int
+encalu(unsigned char *p, int opcode, int digit, Inst *in)
+{
+	int n;
+
+	if(in->src.type != Dconst)
+		return encregreg(p, opcode, in->width, in->dst.reg, in->src.reg);
+	if(in->width != 4 && in->width != 8)
+		return -1;
+	n = 0;
+	if(in->width == 8 || in->dst.reg >= R8)
+		p[n++] = rex(in->width==8, 0, in->dst.reg>=R8);
+	p[n++] = 0x81;
+	p[n++] = modrm(3, digit, in->dst.reg);
+	putimm32(p+n, in->src.ival);
 	return n+4;
 }
 
@@ -756,9 +818,9 @@ encinst(Inst *in, unsigned char *p, long pc, long *labeloff, int nlabels, int un
 		if(in->src.type == Dabs)
 			return encabs(p, 0x8b, in->width, in->dst.reg, in->src.ival, ripsym(&in->src));
 		if(in->dst.type == Dmem)
-			return encmem(p, 0x89, in->width, in->src.reg, in->dst.reg, in->dst.ival);
+			return encmem(p, 0x89, in->width, in->src.reg, &in->dst);
 		if(in->src.type == Dmem)
-			return encmem(p, 0x8b, in->width, in->dst.reg, in->src.reg, in->src.ival);
+			return encmem(p, 0x8b, in->width, in->dst.reg, &in->src);
 		if(in->src.type == Dconst){
 			n = 0;
 			if(in->width == 8){
@@ -811,7 +873,7 @@ encinst(Inst *in, unsigned char *p, long pc, long *labeloff, int nlabels, int un
 		 * 0x8b) - LEA differs only in its opcode byte (0x8d) and in
 		 * never actually touching memory (computes the address,
 		 * doesn't dereference it) - the selector's own OADDR case. */
-		return encmem(p, 0x8d, in->width, in->dst.reg, in->src.reg, in->src.ival);
+		return encmem(p, 0x8d, in->width, in->dst.reg, &in->src);
 
 	case AMOVSXD:
 		/* MOVSXD dst(r64), src(r/m32) - opcode 0x63, REX.W always set. */
@@ -840,25 +902,34 @@ encinst(Inst *in, unsigned char *p, long pc, long *labeloff, int nlabels, int un
 		return n;
 
 	case AADD:
-		return encregreg(p, 0x01, in->width, in->dst.reg, in->src.reg);
+		return encalu(p, 0x01, 0, in);
 
 	case ASUB:
-		return encregreg(p, 0x29, in->width, in->dst.reg, in->src.reg);
+		return encalu(p, 0x29, 5, in);
 
 	case AAND:
-		return encregreg(p, 0x21, in->width, in->dst.reg, in->src.reg);
+		return encalu(p, 0x21, 4, in);
 
 	case AOR:
-		return encregreg(p, 0x09, in->width, in->dst.reg, in->src.reg);
+		return encalu(p, 0x09, 1, in);
 
 	case AXOR:
-		return encregreg(p, 0x31, in->width, in->dst.reg, in->src.reg);
+		return encalu(p, 0x31, 6, in);
 
 	case AIMUL:
 		/* IMUL r, r/m - 0F AF /r - operand order is reversed from
 		 * ADD/SUB's own opcode (reg field is the DESTINATION here,
 		 * not the source) - can't reuse encregreg() as-is. */
 		n = 0;
+		if(in->src.type == Dconst) {
+			/* IMUL r, r, imm32 */
+			if(in->width == 8 || in->dst.reg >= R8)
+				p[n++] = rex(in->width==8, in->dst.reg>=R8, in->dst.reg>=R8);
+			p[n++] = 0x69;
+			p[n++] = modrm(3, in->dst.reg, in->dst.reg);
+			putimm32(p+n, in->src.ival);
+			return n+4;
+		}
 		if(in->width == 2)
 			p[n++] = 0x66;
 		if(in->width == 8 || in->dst.reg >= R8 || in->src.reg >= R8)
@@ -920,8 +991,10 @@ encinst(Inst *in, unsigned char *p, long pc, long *labeloff, int nlabels, int un
 			p[n++] = 0x66;
 		if(in->width == 8 || in->dst.reg >= R8)
 			p[n++] = rex(in->width==8, 0, in->dst.reg>=R8);
-		p[n++] = 0xd3;
+		p[n++] = in->src.type == Dconst ? 0xc1 : 0xd3;
 		p[n++] = modrm(3, in->op==ASHL ? 4 : in->op==ASHR ? 5 : 7, in->dst.reg);
+		if(in->src.type == Dconst)
+			p[n++] = in->src.ival;
 		return n;
 
 	case ASUBI:
@@ -958,7 +1031,7 @@ encinst(Inst *in, unsigned char *p, long pc, long *labeloff, int nlabels, int un
 		return 2;
 
 	case ACMP:
-		return encregreg(p, 0x39, in->width, in->dst.reg, in->src.reg);
+		return encalu(p, 0x39, 7, in);
 
 	case AJMPR:
 	case ACALLR:
@@ -992,9 +1065,9 @@ encinst(Inst *in, unsigned char *p, long pc, long *labeloff, int nlabels, int un
 		if(in->src.type == Dabs)
 			return encsseabs(p, sse, 0x10, 0, in->dst.reg, in->src.ival, ripsym(&in->src));
 		if(in->dst.type == Dmem)
-			return encssemem(p, sse, 0x11, 0, in->src.reg, in->dst.reg, in->dst.ival);
+			return encssemem(p, sse, 0x11, 0, in->src.reg, &in->dst);
 		if(in->src.type == Dmem)
-			return encssemem(p, sse, 0x10, 0, in->dst.reg, in->src.reg, in->src.ival);
+			return encssemem(p, sse, 0x10, 0, in->dst.reg, &in->src);
 		return encsseregreg(p, sse, 0x10, 0, in->dst.reg, in->src.reg);
 
 	case AADDSD:
@@ -1160,6 +1233,7 @@ gotrewrite(Inst *first)
 		m->type = Dmem;
 		m->reg = t;
 		m->ival = 0;
+		m->scale = 0;
 		m->sym = 0;
 		memset(in, 0, sizeof *in);
 		in->op = AMOV;

@@ -152,3 +152,4 @@ compound_pointer_effects
 riscv64-abi/psabi_ext
 bitconst
 memmove_overlap
+far_branch

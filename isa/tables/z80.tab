@@ -30,17 +30,34 @@
 ; "H" from "IXH" by encoding - only by which prefix byte, if any,
 ; came before them), NOT a fresh number - that's what makes DD/FD's
 ; real "redirect H/L's own field slot" behavior fall out of the
-; existing `/f=N:3@S` folding mechanism for free, zero new machinery.
+; ordinary register bits of the byte for free, zero new machinery.
 .REG ixh IXHL 4 1
 .REG ixl IXHL 5 1
 .REG iyh IYHL 4 1
 .REG iyl IYHL 5 1
+
+; ---- operand roles ----
+; r8n: r8 without `(hl)` - the other operand of LD r,(IX+d), where (IX+d)
+; takes that slot. r8ix, r8iy: with a DD/FD prefix H and L are IXH/IXL
+; (IYH/IYL), so B/C/D/E/A or the index register's halves, never H, L or (HL)
+; in the same instruction.
+.ROLE r8n   reg   class=R8:0,1,2,3,4,5,7
+.ROLE r8ix  reg   class=R8:0,1,2,3,7 class=IXHL
+.ROLE r8iy  reg   class=R8:0,1,2,3,7 class=IYHL
+.ROLE ixmem mem   base=ix bits=8
+.ROLE iymem mem   base=iy bits=8
+; the bit number of BIT/SET/RES
+.ROLE imm3  count bits=3
+.ROLE rel8  rel   bits=8
 
 .CLASS z80=0x2
 .CLASS z80u=0x4
 .CLASS z80ix8=0x8
 
 .CPU z80 classes=i8080,z80,z80ix8,z80u
+
+; LD A,I / LD A,R, EX AF,AF'
+.KEYWORD i r af'
 
 ; =====================================================================
 ; Full documented + widely-relied-upon undocumented Z80 ISA - added in
@@ -52,13 +69,15 @@
 ; header comment for what's real vs deliberately out of scope.
 ; =====================================================================
 
+.CLASS z80
+
 ; JR e - 0x18 + 1-byte signed displacement, relative to the byte AFTER
 ; the displacement (i.e. PC+2 from JR's own opcode) - exactly what
-; `cb`'s own "relative to the end of THIS instruction" semantics
+; `rel8`'s own "relative to the end of THIS instruction" semantics
 ; already compute (walk()'s own TOK_REL, unchanged - JR needed no new
 ; mechanism at all, same relative-addressing reuse RISC-V's branches
 ; already proved for the fields-style side).
-.INSTR jr rel8 18 cb CLASS=z80
+.INSTR jr   e:rel8 = 18 e
 
 ; JR Z,e / JR NZ,e - own mnemonics, not a generic "jr cc,e" with a
 ; condition OPERAND: real Z80 condition mnemonics (Z/NZ/C/NC/...)
@@ -71,10 +90,9 @@
 ; project's own tables have deferred. Z/NZ alone (no collision, both
 ; needed for a real taken/not-taken branch test) is what this subset
 ; actually needs.
-.INSTR jrz  rel8 28 cb CLASS=z80
-.INSTR jrnz rel8 20 cb CLASS=z80
-.INSTR jrc  rel8 38 cb CLASS=z80
-.INSTR jrnc rel8 30 cb CLASS=z80
+.EACH op,n  jrnz,100  jrz,101  jrnc,110  jrc,111
+.INSTR {op} e:rel8 = 00{n}000 e
+.END
 
 ; A JP to a label within reach of JR is assembled as the JR (two bytes
 ; instead of three): the code generator writes every jump long and the
@@ -89,10 +107,10 @@
 ; ---- Phase 1: rest of the documented, non-indexed (no IX/IY) set ----
 
 ; LD A,I / LD A,R / LD I,A / LD R,A - ED-prefixed, fully fixed.
-.INSTR ldai "" ED 57 CLASS=z80
-.INSTR ldar "" ED 5F CLASS=z80
-.INSTR ldia "" ED 47 CLASS=z80
-.INSTR ldra "" ED 4F CLASS=z80
+.INSTR ldai = ED 57
+.INSTR ldar = ED 5F
+.INSTR ldia = ED 47
+.INSTR ldra = ED 4F
 
 ; LD BC/DE/SP,(nn) and LD (nn),BC/DE/SP - ED,01pp1011/01pp0011, P
 ; folded at bits 5:4. Must come AFTER the HL-specific short forms in
@@ -100,52 +118,48 @@
 ; (real Z80 also has a valid, non-canonical ED-prefixed encoding for HL), so first-match-wins
 ; already resolves any HL operand to the shorter canonical form above
 ; - this pair only ever actually fires for BC/DE/SP in practice.
-.INSTR ld rr,ripmem ED 4B /f=1:2@4 iw CLASS=z80
-.INSTR ld addr16,rr ED 43 /f=2:2@4 iw=1 CLASS=z80
+.INSTR ld   r:rr, m:ripmem = ED 01rr1011 m
+.INSTR ld   n:addr16, r:rr = ED 01rr0011 n
 
 ; EX AF,AF' / EXX - dedicated mnemonics: `af'` needs a shadow-register
 ; syntax this DSL doesn't have (EX DE,HL and EX (SP),HL: 8080.tab).
-.INSTR exaf "" 08 CLASS=z80
-.INSTR exx "" D9 CLASS=z80
+.INSTR exaf = 08
+.INSTR exx  = D9
 
 ; ADC/SBC HL,rr - ED,01pp1010 / ED,01pp0010, P folded @4.
-.INSTR adc hl,rr ED 4A /f=2:2@4 CLASS=z80
-.INSTR sbc hl,rr ED 42 /f=2:2@4 CLASS=z80
+.INSTR adc  hl, r:rr = ED 01rr1010
+.INSTR sbc  hl, r:rr = ED 01rr0010
 
 ; NEG - ED-prefixed, fixed.
-.INSTR neg  "" ED 44 CLASS=z80
+.INSTR neg = ED 44
 
 ; CB-prefixed generic rotate/shift on r8 - CB,OOOOORRR-shaped (R
 ; folded @0), one record per real op group. (SLL/CB 30-37 is real but
 ; UNDOCUMENTED - Phase 4, not here.)
-.INSTR rlc r8 CB 00 /f=1:3@0 CLASS=z80
-.INSTR rrc r8 CB 08 /f=1:3@0 CLASS=z80
-.INSTR rl  r8 CB 10 /f=1:3@0 CLASS=z80
-.INSTR rr  r8 CB 18 /f=1:3@0 CLASS=z80
-.INSTR sla r8 CB 20 /f=1:3@0 CLASS=z80
-.INSTR sra r8 CB 28 /f=1:3@0 CLASS=z80
-.INSTR srl r8 CB 38 /f=1:3@0 CLASS=z80
+.EACH op,n  rlc,000  rrc,001  rl,010  rr,011  sla,100  sra,101  srl,111
+.INSTR {op} r:r8 = CB 00{n}rrr
+.END
 
 ; BIT/RES/SET b,r - CB,MMbbbrrr (M=01/10/11 mode, folded into the
 ; literal base byte already; b folded @3, r folded @0). `imm3` (the
 ; generic `imm`+width role, reused - bit numbers 0-7 need no dedicated
 ; role of their own).
-.INSTR bit imm3,r8 CB 40 /f=1:3@3 /f=2:3@0 CLASS=z80
-.INSTR res imm3,r8 CB 80 /f=1:3@3 /f=2:3@0 CLASS=z80
-.INSTR set imm3,r8 CB C0 /f=1:3@3 /f=2:3@0 CLASS=z80
+.INSTR bit  b:imm3, r:r8 = CB 01bbbrrr
+.INSTR res  b:imm3, r:r8 = CB 10bbbrrr
+.INSTR set  b:imm3, r:r8 = CB 11bbbrrr
 
 ; DJNZ e - same relative-addressing reuse as JR (walk()'s TOK_REL,
 ; unchanged).
-.INSTR djnz rel8 10 cb CLASS=z80
+.INSTR djnz e:rel8 = 10 e
 
 ; RETI/RETN - ED-prefixed, fixed.
-.INSTR reti  "" ED 4D CLASS=z80
-.INSTR retn  "" ED 45 CLASS=z80
+.INSTR reti = ED 4D
+.INSTR retn = ED 45
 
 ; Interrupt modes - ED-prefixed, fixed.
-.INSTR im0  "" ED 46 CLASS=z80
-.INSTR im1  "" ED 56 CLASS=z80
-.INSTR im2  "" ED 5E CLASS=z80
+.INSTR im0 = ED 46
+.INSTR im1 = ED 56
+.INSTR im2 = ED 5E
 
 ; IN r,(C) (ED,01rrr000, R folded @3 - `r8n` excludes the real
 ; (HL)-shaped slot, message 1's own note: that slot is the UNDOCUMENTED
@@ -153,130 +167,100 @@
 ; (literal register-name role, the port-select half of `(C)`) via the
 ; same generic fallback "ix"/"iy" already use - no dedicated mechanism
 ; needed.
-.INSTR in r8n,c ED 40 /f=1:3@3 CLASS=z80
-.INSTR out c,r8n ED 41 /f=2:3@3 CLASS=z80
+.INSTR in   r:r8n, c = ED 01rrr000
+.INSTR out  c, r:r8n = ED 01rrr001
 
 ; Block transfer/compare/input/output - all fixed, ED-prefixed.
-.INSTR ldi  "" ED A0 CLASS=z80
-.INSTR ldir "" ED B0 CLASS=z80
-.INSTR ldd  "" ED A8 CLASS=z80
-.INSTR lddr "" ED B8 CLASS=z80
-.INSTR cpi  "" ED A1 CLASS=z80
-.INSTR cpir "" ED B1 CLASS=z80
-.INSTR cpd  "" ED A9 CLASS=z80
-.INSTR cpdr "" ED B9 CLASS=z80
-.INSTR ini  "" ED A2 CLASS=z80
-.INSTR inir "" ED B2 CLASS=z80
-.INSTR ind  "" ED AA CLASS=z80
-.INSTR indr "" ED BA CLASS=z80
-.INSTR outi "" ED A3 CLASS=z80
-.INSTR otir "" ED B3 CLASS=z80
-.INSTR outd "" ED AB CLASS=z80
-.INSTR otdr "" ED BB CLASS=z80
+.INSTR ldi  = ED A0
+.INSTR ldir = ED B0
+.INSTR ldd  = ED A8
+.INSTR lddr = ED B8
+.INSTR cpi  = ED A1
+.INSTR cpir = ED B1
+.INSTR cpd  = ED A9
+.INSTR cpdr = ED B9
+.INSTR ini  = ED A2
+.INSTR inir = ED B2
+.INSTR ind  = ED AA
+.INSTR indr = ED BA
+.INSTR outi = ED A3
+.INSTR otir = ED B3
+.INSTR outd = ED AB
+.INSTR otdr = ED BB
 
 ; BCD/nibble rotate - fixed, ED-prefixed.
-.INSTR rld "" ED 6F CLASS=z80
-.INSTR rrd "" ED 67 CLASS=z80
+.INSTR rld = ED 6F
+.INSTR rrd = ED 67
 
 ; ---- Phase 2: IX/IY as plain 16-bit registers (no displacement) ----
 
-.INSTR ld ix,imm16 DD 21 iw CLASS=z80
-.INSTR ld iy,imm16 FD 21 iw CLASS=z80
-.INSTR ld ix,ripmem DD 2A iw CLASS=z80
-.INSTR ld iy,ripmem FD 2A iw CLASS=z80
-.INSTR ld addr16,ix DD 22 iw=1 CLASS=z80
-.INSTR ld addr16,iy FD 22 iw=1 CLASS=z80
-.INSTR ld sp,ix DD F9 CLASS=z80
-.INSTR ld sp,iy FD F9 CLASS=z80
-.INSTR push ix DD E5 CLASS=z80
-.INSTR push iy FD E5 CLASS=z80
-.INSTR pop  ix DD E1 CLASS=z80
-.INSTR pop  iy FD E1 CLASS=z80
-.INSTR inc ix DD 23 CLASS=z80
-.INSTR dec ix DD 2B CLASS=z80
-.INSTR inc iy FD 23 CLASS=z80
-.INSTR dec iy FD 2B CLASS=z80
+.EACH v,n  ix,011  iy,111
+.INSTR ld   {v}, n:imm16  = 11{n}101 21 n
+.INSTR ld   {v}, m:ripmem = 11{n}101 2A m
+.INSTR ld   n:addr16, {v} = 11{n}101 22 n
+.INSTR ld   sp, {v}       = 11{n}101 F9
+.INSTR push {v}           = 11{n}101 E5
+.INSTR pop  {v}           = 11{n}101 E1
+.END
+.INSTR inc  ix = DD 23
+.INSTR dec  ix = DD 2B
+.INSTR inc  iy = FD 23
+.INSTR dec  iy = FD 2B
 
 ; ADD IX,rr / ADD IY,rr - real Z80 quirk, only 4 combinations each
 ; (BC/DE/itself/SP - IX/IY take the "HL slot" of the normal pp field
 ; when prefixed), so each is its own fully-literal record instead of
 ; a shared fold - see this table's own `.REG ix`/`.REG iy` note.
-.INSTR add ix,bc DD 09 CLASS=z80
-.INSTR add ix,de DD 19 CLASS=z80
-.INSTR add ix,ix DD 29 CLASS=z80
-.INSTR add ix,sp DD 39 CLASS=z80
-.INSTR add iy,bc FD 09 CLASS=z80
-.INSTR add iy,de FD 19 CLASS=z80
-.INSTR add iy,iy FD 29 CLASS=z80
-.INSTR add iy,sp FD 39 CLASS=z80
+.EACH v,n  bc,001  de,011  ix,101  sp,111
+.INSTR add  ix, {v} = DD 00{n}001
+.END
+.EACH v,n  bc,001  de,011  iy,101  sp,111
+.INSTR add  iy, {v} = FD 00{n}001
+.END
 
-.INSTR jp ix DD E9 CLASS=z80
-.INSTR jp iy FD E9 CLASS=z80
-.INSTR exspix "" DD E3 CLASS=z80
-.INSTR exspiy "" FD E3 CLASS=z80
+.INSTR jp   ix = DD E9
+.INSTR jp   iy = FD E9
+.INSTR exspix  = DD E3
+.INSTR exspiy  = FD E3
 
 ; ---- Phase 2b: (IX+d)/(IY+d) real displacement addressing ----
 
-.INSTR ld r8n,ixmem DD 46 /f=1:3@3 ib=2 CLASS=z80
-.INSTR ld ixmem,r8n DD 70 /f=2:3@0 ib=1 CLASS=z80
-.INSTR ld r8n,iymem FD 46 /f=1:3@3 ib=2 CLASS=z80
-.INSTR ld iymem,r8n FD 70 /f=2:3@0 ib=1 CLASS=z80
-.INSTR ld ixmem,imm8 DD 36 ib=1 ib=2 CLASS=z80
-.INSTR ld iymem,imm8 FD 36 ib=1 ib=2 CLASS=z80
+.INSTR ld   r:r8n, m:ixmem  = DD 01rrr110 m
+.INSTR ld   m:ixmem, r:r8n  = DD 01110rrr m
+.INSTR ld   r:r8n, m:iymem  = FD 01rrr110 m
+.INSTR ld   m:iymem, r:r8n  = FD 01110rrr m
+.INSTR ld   m:ixmem, n:imm8 = DD 36 m n
+.INSTR ld   m:iymem, n:imm8 = FD 36 m n
 
-.INSTR inc ixmem DD 34 ib CLASS=z80
-.INSTR dec ixmem DD 35 ib CLASS=z80
-.INSTR inc iymem FD 34 ib CLASS=z80
-.INSTR dec iymem FD 35 ib CLASS=z80
+.INSTR inc  m:ixmem = DD 34 m
+.INSTR dec  m:ixmem = DD 35 m
+.INSTR inc  m:iymem = FD 34 m
+.INSTR dec  m:iymem = FD 35 m
 
 ; ALU A,(IX+d)/(IY+d) - same "base+6" byte every (HL) form already
 ; uses (the r-field's own 110 slot is baked into the literal, no fold
 ; needed), just DD/FD-prefixed with a displacement byte after.
-.INSTR add ixmem DD 86 ib CLASS=z80
-.INSTR adc ixmem DD 8E ib CLASS=z80
-.INSTR sub ixmem DD 96 ib CLASS=z80
-.INSTR sbc ixmem DD 9E ib CLASS=z80
-.INSTR and ixmem DD A6 ib CLASS=z80
-.INSTR xor ixmem DD AE ib CLASS=z80
-.INSTR or  ixmem DD B6 ib CLASS=z80
-.INSTR cp  ixmem DD BE ib CLASS=z80
-.INSTR add iymem FD 86 ib CLASS=z80
-.INSTR adc iymem FD 8E ib CLASS=z80
-.INSTR sub iymem FD 96 ib CLASS=z80
-.INSTR sbc iymem FD 9E ib CLASS=z80
-.INSTR and iymem FD A6 ib CLASS=z80
-.INSTR xor iymem FD AE ib CLASS=z80
-.INSTR or  iymem FD B6 ib CLASS=z80
-.INSTR cp  iymem FD BE ib CLASS=z80
+.EACH op,n  add,000  adc,001  sub,010  sbc,011  and,100  xor,101  or,110  cp,111
+.INSTR {op} m:ixmem = DD 10{n}110 m
+.INSTR {op} m:iymem = FD 10{n}110 m
+.END
 
 ; ---- Phase 3: DD CB/FD CB - rotate/shift/BIT/RES/SET on (IX+d)/
 ; (IY+d), "plain" form (no undocumented register-copy side effect) -
-; displacement BEFORE the final opcode byte (`ib=N` emitted before
-; the literal/`/f`-folded byte in ENCODING token order), the one
+; displacement BEFORE the final opcode byte (`m` written before
+; the opcode byte in the encoding), the one
 ; genuinely unusual real encoding-order detail in the whole ISA -
 ; verified by hand-decoding raw output bytes before ever running one.
 
-.INSTR rlc ixmem DD CB ib=1 06 CLASS=z80
-.INSTR rrc ixmem DD CB ib=1 0E CLASS=z80
-.INSTR rl  ixmem DD CB ib=1 16 CLASS=z80
-.INSTR rr  ixmem DD CB ib=1 1E CLASS=z80
-.INSTR sla ixmem DD CB ib=1 26 CLASS=z80
-.INSTR sra ixmem DD CB ib=1 2E CLASS=z80
-.INSTR srl ixmem DD CB ib=1 3E CLASS=z80
-.INSTR rlc iymem FD CB ib=1 06 CLASS=z80
-.INSTR rrc iymem FD CB ib=1 0E CLASS=z80
-.INSTR rl  iymem FD CB ib=1 16 CLASS=z80
-.INSTR rr  iymem FD CB ib=1 1E CLASS=z80
-.INSTR sla iymem FD CB ib=1 26 CLASS=z80
-.INSTR sra iymem FD CB ib=1 2E CLASS=z80
-.INSTR srl iymem FD CB ib=1 3E CLASS=z80
+.EACH op,n  rlc,000  rrc,001  rl,010  rr,011  sla,100  sra,101  srl,111
+.INSTR {op} m:ixmem = DD CB m 00{n}110
+.INSTR {op} m:iymem = FD CB m 00{n}110
+.END
 
-.INSTR bit imm3,ixmem DD CB ib=2 46 /f=1:3@3 CLASS=z80
-.INSTR res imm3,ixmem DD CB ib=2 86 /f=1:3@3 CLASS=z80
-.INSTR set imm3,ixmem DD CB ib=2 C6 /f=1:3@3 CLASS=z80
-.INSTR bit imm3,iymem FD CB ib=2 46 /f=1:3@3 CLASS=z80
-.INSTR res imm3,iymem FD CB ib=2 86 /f=1:3@3 CLASS=z80
-.INSTR set imm3,iymem FD CB ib=2 C6 /f=1:3@3 CLASS=z80
+.EACH op,n  bit,01  res,10  set,11
+.INSTR {op} b:imm3, m:ixmem = DD CB m {n}bbb110
+.INSTR {op} b:imm3, m:iymem = FD CB m {n}bbb110
+.END
 
 ; ---- Phase 4: undocumented-but-real-silicon opcodes ----
 ; Widely relied on by real ZX Spectrum/Amstrad CPC software and every
@@ -284,12 +268,16 @@
 ; framing: "undocumented Zilog spec, real hardware behavior", not a
 ; speculative extension this project invented).
 
+.CLASS z80u
+
 ; SLL/SLS - CB 30-37, same shape as SLA except the vacated bit 0 is
 ; forced to 1 (not 0) - genuinely a different literal base byte, not
 ; SLA with a flag.
-.INSTR sll r8 CB 30 /f=1:3@0 CLASS=z80u
-.INSTR sll ixmem DD CB ib=1 36 CLASS=z80u
-.INSTR sll iymem FD CB ib=1 36 CLASS=z80u
+.INSTR sll  r:r8    = CB 00110rrr
+.INSTR sll  m:ixmem = DD CB m 36
+.INSTR sll  m:iymem = FD CB m 36
+
+.CLASS z80ix8
 
 ; IXH/IXL/IYH/IYL - real 8-bit halves of IX/IY, occupying H/L's own
 ; field slot (enc 4/5) under a DD/FD prefix (`.REG`'s own note has the
@@ -300,64 +288,42 @@
 ; so a plain (unprefixed) register operand always resolves to the
 ; existing, canonical, unprefixed form first; only IXH/IXL/IYH/IYL
 ; ever actually need these.
-.INSTR inc r8ix DD 04 /f=1:3@3 CLASS=z80ix8
-.INSTR dec r8ix DD 05 /f=1:3@3 CLASS=z80ix8
-.INSTR inc r8iy FD 04 /f=1:3@3 CLASS=z80ix8
-.INSTR dec r8iy FD 05 /f=1:3@3 CLASS=z80ix8
-.INSTR ld r8ix,imm8 DD 06 /f=1:3@3 ib CLASS=z80ix8
-.INSTR ld r8iy,imm8 FD 06 /f=1:3@3 ib CLASS=z80ix8
-.INSTR ld r8ix,r8ix DD 40 /f=1:3@3 /f=2:3@0 CLASS=z80ix8
-.INSTR ld r8iy,r8iy FD 40 /f=1:3@3 /f=2:3@0 CLASS=z80ix8
-.INSTR add r8ix DD 80 /f=1:3@0 CLASS=z80ix8
-.INSTR adc r8ix DD 88 /f=1:3@0 CLASS=z80ix8
-.INSTR sub r8ix DD 90 /f=1:3@0 CLASS=z80ix8
-.INSTR sbc r8ix DD 98 /f=1:3@0 CLASS=z80ix8
-.INSTR and r8ix DD A0 /f=1:3@0 CLASS=z80ix8
-.INSTR xor r8ix DD A8 /f=1:3@0 CLASS=z80ix8
-.INSTR or  r8ix DD B0 /f=1:3@0 CLASS=z80ix8
-.INSTR cp  r8ix DD B8 /f=1:3@0 CLASS=z80ix8
-.INSTR add r8iy FD 80 /f=1:3@0 CLASS=z80ix8
-.INSTR adc r8iy FD 88 /f=1:3@0 CLASS=z80ix8
-.INSTR sub r8iy FD 90 /f=1:3@0 CLASS=z80ix8
-.INSTR sbc r8iy FD 98 /f=1:3@0 CLASS=z80ix8
-.INSTR and r8iy FD A0 /f=1:3@0 CLASS=z80ix8
-.INSTR xor r8iy FD A8 /f=1:3@0 CLASS=z80ix8
-.INSTR or  r8iy FD B0 /f=1:3@0 CLASS=z80ix8
-.INSTR cp  r8iy FD B8 /f=1:3@0 CLASS=z80ix8
+.INSTR inc  r:r8ix         = DD 00rrr100
+.INSTR dec  r:r8ix         = DD 00rrr101
+.INSTR inc  r:r8iy         = FD 00rrr100
+.INSTR dec  r:r8iy         = FD 00rrr101
+.INSTR ld   r:r8ix, n:imm8 = DD 00rrr110 n
+.INSTR ld   r:r8iy, n:imm8 = FD 00rrr110 n
+.INSTR ld   d:r8ix, s:r8ix = DD 01dddsss
+.INSTR ld   d:r8iy, s:r8iy = FD 01dddsss
+.EACH op,n  add,000  adc,001  sub,010  sbc,011  and,100  xor,101  or,110  cp,111
+.INSTR {op} r:r8ix = DD 10{n}rrr
+.INSTR {op} r:r8iy = FD 10{n}rrr
+.END
+
+.CLASS z80u
 
 ; IN (C) / OUT (C),0 - no destination/source register at all (the
 ; port byte is read and discarded / a fixed 0 is written).
-.INSTR in0   "" ED 70 CLASS=z80u
-.INSTR outc0 "" ED 71 CLASS=z80u
+.INSTR in0   = ED 70
+.INSTR outc0 = ED 71
 
 ; DD CB/FD CB register-copy forms (message 2's own real trigger: the
 ; CPU writes the rotate/shift/RES/SET result to (IX+d)/(IY+d) AND
 ; copies it into a register, simultaneously) - same displacement-
-; before-opcode order as Phase 3's plain forms, `/f` folding the
-; COPY-destination register into the SAME final opcode byte instead
+; before-opcode order as Phase 3's plain forms, with the
+; COPY-destination register in the bits of the SAME final opcode byte instead
 ; of a fixed literal. BIT has no copy variant at all (message 2's own
 ; note: it produces no stored result to copy) - not modeled, on
 ; purpose.
-.INSTR rlc ixmem,r8n DD CB ib=1 00 /f=2:3@0 CLASS=z80u
-.INSTR rrc ixmem,r8n DD CB ib=1 08 /f=2:3@0 CLASS=z80u
-.INSTR rl  ixmem,r8n DD CB ib=1 10 /f=2:3@0 CLASS=z80u
-.INSTR rr  ixmem,r8n DD CB ib=1 18 /f=2:3@0 CLASS=z80u
-.INSTR sla ixmem,r8n DD CB ib=1 20 /f=2:3@0 CLASS=z80u
-.INSTR sra ixmem,r8n DD CB ib=1 28 /f=2:3@0 CLASS=z80u
-.INSTR sll ixmem,r8n DD CB ib=1 30 /f=2:3@0 CLASS=z80u
-.INSTR srl ixmem,r8n DD CB ib=1 38 /f=2:3@0 CLASS=z80u
-.INSTR rlc iymem,r8n FD CB ib=1 00 /f=2:3@0 CLASS=z80u
-.INSTR rrc iymem,r8n FD CB ib=1 08 /f=2:3@0 CLASS=z80u
-.INSTR rl  iymem,r8n FD CB ib=1 10 /f=2:3@0 CLASS=z80u
-.INSTR rr  iymem,r8n FD CB ib=1 18 /f=2:3@0 CLASS=z80u
-.INSTR sla iymem,r8n FD CB ib=1 20 /f=2:3@0 CLASS=z80u
-.INSTR sra iymem,r8n FD CB ib=1 28 /f=2:3@0 CLASS=z80u
-.INSTR sll iymem,r8n FD CB ib=1 30 /f=2:3@0 CLASS=z80u
-.INSTR srl iymem,r8n FD CB ib=1 38 /f=2:3@0 CLASS=z80u
-.INSTR res imm3,ixmem,r8n DD CB ib=2 86 /f=1:3@3 /f=3:3@0 CLASS=z80u
-.INSTR set imm3,ixmem,r8n DD CB ib=2 C6 /f=1:3@3 /f=3:3@0 CLASS=z80u
-.INSTR res imm3,iymem,r8n FD CB ib=2 86 /f=1:3@3 /f=3:3@0 CLASS=z80u
-.INSTR set imm3,iymem,r8n FD CB ib=2 C6 /f=1:3@3 /f=3:3@0 CLASS=z80u
+.EACH op,n  rlc,000  rrc,001  rl,010  rr,011  sla,100  sra,101  sll,110  srl,111
+.INSTR {op} m:ixmem, r:r8n = DD CB m 00{n}rrr
+.INSTR {op} m:iymem, r:r8n = FD CB m 00{n}rrr
+.END
+.INSTR res  b:imm3, m:ixmem, r:r8n = DD CB m 10bbbrrr
+.INSTR set  b:imm3, m:ixmem, r:r8n = DD CB m 11bbbrrr
+.INSTR res  b:imm3, m:iymem, r:r8n = FD CB m 10bbbrrr
+.INSTR set  b:imm3, m:iymem, r:r8n = FD CB m 11bbbrrr
 
 ; ---- deliberately NOT implemented (documented reasons) ----
 ; - ED "NOP"s (unassigned ED xx, message 2 #14) and redundant DD/FD
@@ -379,75 +345,54 @@
 ; As at the end of 8080.tab: the Z80's instructions in the spelling of
 ; its manual, beside the table's own.
 
+.CLASS z80
+
 ; JR cc,e
-.INSTR jr nz,rel8 20 cb CLASS=z80
-.INSTR jr z,rel8  28 cb CLASS=z80
-.INSTR jr nc,rel8 30 cb CLASS=z80
-.INSTR jr c,rel8  38 cb CLASS=z80
+.EACH cc,n  nz,100  z,101  nc,110  c,111
+.INSTR jr   {cc}, e:rel8 = 00{n}000 e
+.END
 
 ; LD A,I / LD A,R / LD I,A / LD R,A - `i` and `r` are literal operands,
 ; not registers (8080.tab's note)
-.INSTR ld a,i ED 57 CLASS=z80
-.INSTR ld a,r ED 5F CLASS=z80
-.INSTR ld i,a ED 47 CLASS=z80
-.INSTR ld r,a ED 4F CLASS=z80
+.INSTR ld   a, i = ED 57
+.INSTR ld   a, r = ED 5F
+.INSTR ld   i, a = ED 47
+.INSTR ld   r, a = ED 4F
 
 ; LD (nn),rr / LD (nn),IX / LD (nn),IY (LD (nn),HL is 8080.tab's 22)
-.INSTR ld ripmem,rr ED 43 /f=2:2@4 iw=1 CLASS=z80
-.INSTR ld ripmem,ix DD 22 iw=1 CLASS=z80
-.INSTR ld ripmem,iy FD 22 iw=1 CLASS=z80
+.INSTR ld   m:ripmem, r:rr = ED 01rr0011 m
+.INSTR ld   m:ripmem, ix   = DD 22 m
+.INSTR ld   m:ripmem, iy   = FD 22 m
 
 ; EX AF,AF' / EX (SP),IX / EX (SP),IY / JP (IX) / JP (IY)
-.INSTR ex af,af' 08 CLASS=z80
+.INSTR ex   af, af' = 08
 ; the same without the apostrophe, for assembly inside C text, where a
 ; lone ' opens a character constant to the preprocessor
-.INSTR ex af,af 08 CLASS=z80
-.INSTR ex (sp),ix DD E3 CLASS=z80
-.INSTR ex (sp),iy FD E3 CLASS=z80
-.INSTR jp (ix) DD E9 CLASS=z80
-.INSTR jp (iy) FD E9 CLASS=z80
+.INSTR ex   af, af   = 08
+.INSTR ex   (sp), ix = DD E3
+.INSTR ex   (sp), iy = FD E3
+.INSTR jp   (ix)     = DD E9
+.INSTR jp   (iy)     = FD E9
 
 ; IM 0/1/2
-.INSTR im 0 ED 46 CLASS=z80
-.INSTR im 1 ED 56 CLASS=z80
-.INSTR im 2 ED 5E CLASS=z80
+.INSTR im   0 = ED 46
+.INSTR im   1 = ED 56
+.INSTR im   2 = ED 5E
 
 ; IN r,(C) / OUT (C),r
-.INSTR in r8n,(c)  ED 40 /f=1:3@3 CLASS=z80
-.INSTR out (c),r8n ED 41 /f=2:3@3 CLASS=z80
+.INSTR in   r:r8n, (c) = ED 01rrr000
+.INSTR out  (c), r:r8n = ED 01rrr001
 
 ; ALU A,(IX+d) / A,(IY+d) with the accumulator written
-.INSTR add a,ixmem DD 86 ib CLASS=z80
-.INSTR adc a,ixmem DD 8E ib CLASS=z80
-.INSTR sub a,ixmem DD 96 ib CLASS=z80
-.INSTR sbc a,ixmem DD 9E ib CLASS=z80
-.INSTR and a,ixmem DD A6 ib CLASS=z80
-.INSTR xor a,ixmem DD AE ib CLASS=z80
-.INSTR or  a,ixmem DD B6 ib CLASS=z80
-.INSTR cp  a,ixmem DD BE ib CLASS=z80
-.INSTR add a,iymem FD 86 ib CLASS=z80
-.INSTR adc a,iymem FD 8E ib CLASS=z80
-.INSTR sub a,iymem FD 96 ib CLASS=z80
-.INSTR sbc a,iymem FD 9E ib CLASS=z80
-.INSTR and a,iymem FD A6 ib CLASS=z80
-.INSTR xor a,iymem FD AE ib CLASS=z80
-.INSTR or  a,iymem FD B6 ib CLASS=z80
-.INSTR cp  a,iymem FD BE ib CLASS=z80
+.EACH op,n  add,000  adc,001  sub,010  sbc,011  and,100  xor,101  or,110  cp,111
+.INSTR {op} a, m:ixmem = DD 10{n}110 m
+.INSTR {op} a, m:iymem = FD 10{n}110 m
+.END
+
+.CLASS z80ix8
 
 ; ALU A,IXH/IXL/IYH/IYL (undocumented) with the accumulator written
-.INSTR add a,r8ix DD 80 /f=2:3@0 CLASS=z80ix8
-.INSTR adc a,r8ix DD 88 /f=2:3@0 CLASS=z80ix8
-.INSTR sub a,r8ix DD 90 /f=2:3@0 CLASS=z80ix8
-.INSTR sbc a,r8ix DD 98 /f=2:3@0 CLASS=z80ix8
-.INSTR and a,r8ix DD A0 /f=2:3@0 CLASS=z80ix8
-.INSTR xor a,r8ix DD A8 /f=2:3@0 CLASS=z80ix8
-.INSTR or  a,r8ix DD B0 /f=2:3@0 CLASS=z80ix8
-.INSTR cp  a,r8ix DD B8 /f=2:3@0 CLASS=z80ix8
-.INSTR add a,r8iy FD 80 /f=2:3@0 CLASS=z80ix8
-.INSTR adc a,r8iy FD 88 /f=2:3@0 CLASS=z80ix8
-.INSTR sub a,r8iy FD 90 /f=2:3@0 CLASS=z80ix8
-.INSTR sbc a,r8iy FD 98 /f=2:3@0 CLASS=z80ix8
-.INSTR and a,r8iy FD A0 /f=2:3@0 CLASS=z80ix8
-.INSTR xor a,r8iy FD A8 /f=2:3@0 CLASS=z80ix8
-.INSTR or  a,r8iy FD B0 /f=2:3@0 CLASS=z80ix8
-.INSTR cp  a,r8iy FD B8 /f=2:3@0 CLASS=z80ix8
+.EACH op,n  add,000  adc,001  sub,010  sbc,011  and,100  xor,101  or,110  cp,111
+.INSTR {op} a, r:r8ix = DD 10{n}rrr
+.INSTR {op} a, r:r8iy = FD 10{n}rrr
+.END

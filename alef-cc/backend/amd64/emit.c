@@ -991,5 +991,6 @@ const Backend amd64_backend = {
 	amd64_irglobal,
 	amd64_finish,
 	amd64_print,
-	nil	/* no file-scope asm yet */
+	nil,	/* no file-scope asm yet */
+	1	/* inlines */
 };

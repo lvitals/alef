@@ -242,6 +242,38 @@ subscriptbound(Node *n, Node *ptr, Node *index)
 	index->srccol = n->srccol;
 }
 
+/* n becomes its value converted to t. */
+static void
+convto(Node *n, Type *t)
+{
+	Node *val;
+
+	val = dupn(n);
+	n->type = OCONV;
+	n->right = nil;
+	n->t = t;
+	n->left = val;
+}
+
+/*
+ * C's `unsigned short` where int holds all its values: it promotes to
+ * int, not to unsigned.  Alef's usint is unsigned in arithmetic (the
+ * tables), and so is C's where int is no wider (the Z80 family).
+ */
+static int
+cushort(Type *t)
+{
+	return cmode && t->type == TSUINT && t->size < builtype[TINT]->size;
+}
+
+/* A C bitfield narrower than int, whatever its declared sign: int too. */
+static int
+cbitfield(Node *n)
+{
+	return cmode && n->type == OBITF && n->aux != nil && ((1<<n->t->type) & MUNSIGNED) &&
+		((Type*)n->aux)->bitw < 8 * builtype[TINT]->size;
+}
+
 static int
 tmathop(Node *n, int logical, int comparison)
 {
@@ -261,19 +293,19 @@ tmathop(Node *n, int logical, int comparison)
 	/* C's signed char is a real one-byte signed integer.  Alef has a
 	 * distinct TSCHAR type for it; promote it before consulting the
 	 * ordinary arithmetic tables, just as the C integer promotions do. */
-	if(l->t->type == TSCHAR){
-		newn = dupn(l);
-		l->type = OCONV;
-		l->right = nil;
-		l->t = builtype[TINT];
-		l->left = newn;
-	}
-	if(r->t->type == TSCHAR){
-		newn = dupn(r);
-		r->type = OCONV;
-		r->right = nil;
-		r->t = builtype[TINT];
-		r->left = newn;
+	if(l->t->type == TSCHAR || cushort(l->t) || cbitfield(l))
+		convto(l, builtype[TINT]);
+	if(r->t->type == TSCHAR || cushort(r->t) || cbitfield(r))
+		convto(r, builtype[TINT]);
+	/* C: a shift has the type of its promoted left operand, whatever the
+	 * count's; Alef takes the operands' common type */
+	if(cmode && (n->type == OLSH || n->type == ORSH || n->type == OLSHEQ || n->type == ORSHEQ) &&
+	   ((1<<l->t->type) & MINTEGRAL) && ((1<<r->t->type) & MINTEGRAL)) {
+		bt = l->t;
+		if(bt->size < builtype[TINT]->size)
+			bt = builtype[TINT];
+		if(r->t->type != bt->type)
+			convto(r, bt);
 	}
 
 	if(l->t->type == TIND && n->type == OSUB && r->t->type == TIND) {

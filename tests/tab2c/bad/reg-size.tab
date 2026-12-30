@@ -1,0 +1,5 @@
+; expect: 4: error: register size '1b' is not a number
+.ARCH t
+.INCLUDE ../base.tab
+.REG d R8 2 1b
+.INSTR nop = 00

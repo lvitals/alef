@@ -24,6 +24,10 @@ ld ix,0x1234   | ld ix,1234h   | dd213412
 ld a,(ix+5)    | ld a,(ix+5)   | dd7e05
 ld (iy-2),7    | ld (iy-2),7   | fd36fe07
 set 7,(iy-1)   | set 7,(iy-1)  | fdcbfffe
+res 0,(ix+1),b | -             | ddcb0180
+res 3,(iy-2),a | -             | fdcbfe9f
+set 0,(ix+1),c | -             | ddcb01c1
+set 7,(iy+4),l | -             | fdcb04fd
 add ix,sp      | add ix,sp     | dd39
 ld ixh,5       | ld ixh,5      | dd2605
 add iyl        | add a,iyl     | fd85
@@ -82,3 +86,5 @@ ld a,'A'       | ld a,41h      | 3e41
 ld hl,x+3      | ld hl,106h    | 210601
 ld (ix+2+3),a  | ld (ix+5),a   | dd7705
 ld a,0b101    | ld a,5        | 3e05
+ld bc,-0xF1C9 -1 | ld bc,0e36h | 01360e
+ld hl,-65535   | ld hl,1       | 210100

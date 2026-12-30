@@ -162,11 +162,34 @@ load_opcodes(const char *sixh)
 	return nopcodes > 0;
 }
 
+/* `.EACH op,n  add,000  sub,010`: a `.INSTR {op}` below it stands for
+ * every value of op */
+static void
+add_each_mnemonics(const char *each, const char *var)
+{
+	char buf[MaxLine], *tok, *save = NULL, *p;
+	int i, at = -1, group = 0;
+
+	strcpy(buf, each);
+	for(tok = strtok_r(buf, " \t\r\n", &save); tok; tok = strtok_r(NULL, " \t\r\n", &save), group++){
+		for(i = 0, p = tok; p; i++){
+			tok = p;
+			p = strchr(p, ',');
+			if(p)
+				*p++ = 0;
+			if(group == 0 && !strcmp(tok, var))
+				at = i;
+			else if(group > 0 && i == at)
+				add_tab_mnemonic(tok);
+		}
+	}
+}
+
 static int
 load_tab_mnemonics(const char *tab)
 {
 	FILE *f;
-	char line[MaxLine];
+	char line[MaxLine], each[MaxLine] = "";
 	char *p, *q;
 
 	f = fopen(tab, "r");
@@ -175,6 +198,8 @@ load_tab_mnemonics(const char *tab)
 		return 0;
 	}
 	while(fgets(line, sizeof line, f)){
+		if(strncmp(line, ".EACH", 5) == 0)
+			strcpy(each, line + 5);
 		if(strncmp(line, ".INSTR", 6) != 0)
 			continue;
 		p = line + 6;
@@ -184,7 +209,11 @@ load_tab_mnemonics(const char *tab)
 		while(*q && *q != ' ' && *q != '\t' && *q != '\n' && *q != '\r')
 			q++;
 		*q = 0;
-		add_tab_mnemonic(p);
+		if(*p == '{' && q[-1] == '}'){
+			q[-1] = 0;
+			add_each_mnemonics(each, p + 1);
+		}else
+			add_tab_mnemonic(p);
 	}
 	fclose(f);
 	return 1;

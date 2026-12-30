@@ -43,7 +43,7 @@ The Z80 stresses three assumptions the amd64 work did not: an 8-bit datapath wit
 
 **Output format and bring-up.** A CP/M `.com` image has no loader that chooses an entry point, so the image begins with a jump to `main` (or, for a bare image, the code `ld sp,<stack>; jp main`). The linker's `--format=bin` writes code then data with no padding, loaded from `--org` (`0x100` for CP/M; `0` for bare metal). The emulator `tools/cpm/cpm` runs CP/M images (`-h`) and bare images (`-b[org]`).
 
-**Table specialities.** The Z80 has no ModRM equivalent; most opcodes embed one or two 3-bit register or bit-number fields directly in a literal opcode byte (`LD r,r'` is `01DDDSSS`). The table format grew the `/f=N:W@S` token for this (Chapter 8). Because such folds are easy to get wrong (for example, folding the wrong operand of `LD (nn),HL`), every table is tested end to end against known encodings.
+**Table specialities.** The Z80 has no ModRM equivalent; most opcodes embed one or two 3-bit register or bit-number fields directly in a literal opcode byte (`LD r,r'` is `01DDDSSS`). The tables write such a byte bit by bit, `01dddsss` (Chapter 8). Because an operand is easy to put in the wrong place (for example, that of `LD (nn),HL`), every table is tested end to end against known encodings.
 
 **Results.** All 145 native programs of the test suite that are meaningful on a bare/CP-M target pass under the emulator (one test that deliberately includes the host's real system headers is excluded as irrelevant to a bare-metal binary).
 

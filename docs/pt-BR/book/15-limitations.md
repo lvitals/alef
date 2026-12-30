@@ -45,8 +45,10 @@ em tempo de execução.
 * **Um otimizador modesto.** Os back-ends baseados na IR rematerializam
   constantes, endereçam slots de pilha diretamente, fundem comparações com
   desvios, mantêm locais em registradores preservados no amd64 e reduzem
-  `switch` densos a tabelas de saltos (Capítulo 4A). Não há *inlining*, nem
-  eliminação de subexpressões comuns, nem análise global de fluxo de dados.
+  `switch` densos a tabelas de saltos (Capítulo 4A). Só o amd64
+  também faz *inlining* de funções pequenas, reaproveita subexpressões comuns
+  e tem um passo de *peephole*, e sempre um bloco por vez: não há análise
+  global de fluxo de dados nem um alocador de registradores de verdade.
   O projeto ordena o trabalho como *primeiro correção, depois otimização onde
   a medição justificar*.
 * **A família Z80** usa um modelo de pilha/acumulador (Seção 7.2):

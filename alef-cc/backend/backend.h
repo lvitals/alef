@@ -29,6 +29,7 @@ struct Backend {
 	void (*print)(const CompilationContext*, const struct IrModule *unit, char*);
 	/* optional: basic asm at file scope (`__asm__("...");`), in order */
 	void (*toplevelasm)(const CompilationContext*, const char*);
+	int inlines;	/* small functions of the unit go inline (ir_inline()) */
 };
 
 /* The native backend for `t`; fatal when this build has none. */

@@ -1,0 +1,24 @@
+; The machine the tests' tables extend: `.ARCH t`, then .INCLUDE.
+.ENDIAN     little
+.WORDSIZE   2
+.INSNALIGN  1
+.STACKALIGN 1
+.REDZONE    0
+.ELFMACHINE 0
+.ENCSTYLE   bytes
+.REG b  R8 0 1
+.REG c  R8 1 1
+.REG a  R8 7 1
+.REG hl RR16 2 2
+.REG sp SP16 3 2 sp
+.CLASS base=0x1
+.ROLE r8     reg   class=R8
+.ROLE rr     reg   class=RR16 class=SP16
+.ROLE imm3   count bits=3
+.ROLE imm6   imm   bits=6
+.ROLE imm8   imm   bits=8
+.ROLE imm16  imm   bits=16 label
+.ROLE addr16 imm   bits=16 label
+.ROLE rel8   rel   bits=8
+.ROLE mem    sized
+.KEYWORD nz

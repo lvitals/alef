@@ -1,0 +1,26 @@
+; a fixed-width machine, with the default class
+.ARCH f
+.ENDIAN     little
+.WORDSIZE   8
+.INSNALIGN  4
+.STACKALIGN 16
+.REDZONE    0
+.ELFMACHINE 0
+.ENCSTYLE   fields
+.REG x0 G 0 8
+.REG x1 G 1 8
+.ROLE rd    reg
+.ROLE rs1   reg
+.ROLE imm12 imm bits=12 label
+.ROLE imm10 imm bits=10
+.ROLE rel13 rel bits=13
+.RELOC R_LO12 size=4 pcrel=0
+.FORMAT I bits=32 layout=imm[11:0] rs1:5 funct3:3 rd:5 opcode:7
+.FORMAT B bits=32 layout=imm[12|10:5] rs2:5 rs1:5 funct3:3 imm[4:1|11] opcode:7
+.ROLE rs2 reg
+.INSTR addi rd, rs1, imm:imm12 = I opcode=0010011 funct3=000 imm@R_LO12
+.INSTR stop                    = I opcode=1110011 funct3=0x0 rd=00000 rs1=0x0 imm=2
+.INSTR jal  imm:rel13          = B opcode=1101111 funct3=000 rs1=00000 rs2=00000
+.INSTR beq  rs1, rs2, imm:rel13 = B opcode=1100011 funct3=000
+.INSTR bne  rs1, rs2, imm:rel13 = B opcode=1100011 funct3=001
+.FAR beq bne jal

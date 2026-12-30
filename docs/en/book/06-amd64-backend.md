@@ -4,13 +4,13 @@
 > responsibility: `select.c` (instruction selection from the IR), `emit.c`
 > (instruction stream, data layout, the `Backend` descriptor), `listing.c`
 > (assembly text for `alef-as`), `object.c` (Obj6 object and standalone ELF),
-> `asm6.c` (the encoder) and `six.h`/`amd64.h` (shared declarations).
+> `peep.c` (the peephole pass), `asm6.c` (the encoder) and `six.h`/`amd64.h` (shared declarations).
 
 The amd64 back-end (`alef-cc/backend/amd64/`) is the oldest and most exhaustively validated back-end and the reference for the others. It selects instructions from the IR (Chapter 4A), encodes them (REX prefixes, ModRM/SIB bytes) with a small hand-written encoder, and produces either a standalone ELF executable or an `Obj6` object for the linker. It implements the System V AMD64 ABI. This chapter describes its design, decision by decision.
 
 ## 6.1 Overview and vocabulary
 
-Instruction selection (`select.c`) produces a chain of `Inst` records (`six.h`): an opcode (`AMOV`, `AADD`, `AJLO`, …), a destination and a source `Adres` (an addressing form: register `Dreg`, memory `Dmem` with an arbitrary base register and displacement, absolute `Dabs`, constant `Dconst`, and a symbol reference for relocations). The encoder (`asm6.c`, `six_encode()`) turns the chain into bytes in two passes. The register file is the sixteen general registers `Rax…R15` (numbered as in hardware, so that "register number" and "encoding" coincide) plus `Xmm0…Xmm7` for SSE. Two register files never share an operand slot: the *opcode* always says which file an operand uses.
+Instruction selection (`select.c`) produces a chain of `Inst` records (`six.h`): an opcode (`AMOV`, `AADD`, `AJLO`, …), a destination and a source `Adres` (an addressing form: register `Dreg`, memory `Dmem` with an arbitrary base register, an optional scaled index register and a displacement, absolute `Dabs`, constant `Dconst`, and a symbol reference for relocations). The encoder (`asm6.c`, `six_encode()`) turns the chain into bytes in two passes. The register file is the sixteen general registers `Rax…R15` (numbered as in hardware, so that "register number" and "encoding" coincide) plus `Xmm0…Xmm7` for SSE. Two register files never share an operand slot: the *opcode* always says which file an operand uses.
 
 ## 6.2 Frame layout and the register model
 

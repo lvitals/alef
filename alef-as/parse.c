@@ -940,13 +940,30 @@ parseoperand(char **pp, Operand *op)
 			op->kind = OP_MEM;
 			op->u.mem.basereg = findreg(buf);
 			op->u.mem.disp = 0;
+			op->u.mem.hasindex = 0;
 			p = skipws(p);
-			if (*p == '+' || *p == '-') {
+			/* [base+index*scale+disp]: the index only on amd64 */
+			while (*p == '+' || *p == '-') {
 				int neg = *p == '-';
+				char *star;
+
 				p++;
 				p = skipws(p);
 				readtoken(&p, buf, sizeof buf);
-				op->u.mem.disp = parsenum(buf, neg);
+				star = strchr(buf, '*');
+				if (star != NULL)
+					*star = '\0';
+				if (findreg(buf) >= 0) {
+					if (neg || op->u.mem.hasindex)
+						die("a memory operand takes one index register, added");
+					op->u.mem.hasindex = 1;
+					op->u.mem.indexreg = findreg(buf);
+					op->u.mem.scale = star != NULL ? (int)parsenum(star + 1, 0) : 1;
+				} else {
+					if (star != NULL)
+						die("expected an index register before '*'");
+					op->u.mem.disp += parsenum(buf, neg);
+				}
 				p = skipws(p);
 			}
 		} else {
@@ -1750,16 +1767,1185 @@ prescanconsts(FILE *f, const char *text)
 	free(pre);
 }
 
+/* The file being parsed, and what its lines have said so far. */
+typedef struct Source Source;
+struct Source {
+	FILE *f;		/* its text: from here, or, NULL, from text */
+	const char *text;
+	char line[1024];	/* the one being read, comments cut */
+	char label[MaxIdent];	/* its label... */
+	int haslabel;		/* ... until a statement took it */
+	char dir[32];		/* its directive's name */
+	int section;		/* .data/.text switch this */
+	int norelax;		/* `.relax off` in force */
+	Stmt *out;
+	int n, maxstmts;
+	char *fileout;		/* .file */
+	size_t fileoutcap;
+};
+
+/* A label add bytes from here. */
+static void
+addlabel(Source *src, const char *name, long add)
+{
+	newdata(src->out, &src->n, src->maxstmts, STMT_LABEL, src->section, name)->labeladd = add;
+}
+
+/* A statement carrying the line's label. */
+static Stmt *
+newstmt(Source *src, int kind)
+{
+	return newdata(src->out, &src->n, src->maxstmts, kind, src->section,
+		src->haslabel ? src->label : NULL);
+}
+
+/* name = symbol or symbol+N: another name for that place */
+static void
+addset(Source *src, const char *name, const Zexpr *x)
+{
+	Stmt *st;
+
+	st = newdata(src->out, &src->n, src->maxstmts, STMT_SET, src->section, name);
+	st->quadaddend = x->v;
+	strcpy(st->quadtarget, x->sym);
+}
+
+/* The len characters at p in dst, the place (`.`) in them a label of its
+ * own, left here; its length. */
+static size_t
+placeexpr(Source *src, char *dst, size_t cap, const char *p, size_t len)
+{
+	char here[MaxIdent];
+
+	snprintf(here, sizeof here, "..here%d", g_anon);
+	if (rewritedots(dst, cap, p, len, here)) {
+		g_anon++;
+		addlabel(src, here, 0);
+	}
+	return strlen(dst);
+}
+
+static void
+dir_phase(Source *src, char *p)
+{
+	size_t len = strlen(p);
+
+	if (g_phase)
+		die(".phase inside .phase");
+	while (len > 0 && isspace((unsigned char)p[len - 1]))
+		len--;
+	if (len == 0 || len >= sizeof g_phasebase)
+		die(".phase needs the address the code will run at");
+	memcpy(g_phasebase, p, len);
+	g_phasebase[len] = '\0';
+	if (hasdot(g_phasebase, len))
+		die(".phase: '.' in the address");
+	snprintf(g_phasestart, sizeof g_phasestart, "..phase%d", g_anon++);
+	addlabel(src, g_phasestart, 0);
+	g_phase = 1;
+}
+
+static void
+dir_dephase(Source *src, char *p)
+{
+	(void)src;
+	(void)p;
+	if (!g_phase)
+		die(".dephase without .phase");
+	g_phase = 0;
+}
+
+/* A section by its name, -1: one with no runtime payload in Obj6
+ * (metadata, debugging). */
+static int
+sectionof(const char *name)
+{
+	if (!strcmp(name, ".text"))
+		return Obj6Code;
+	if (!strcmp(name, ".data"))
+		return Obj6Data;
+	if (!strncmp(name, ".rodata", 7))
+		return Obj6Rodata;
+	if (!strcmp(name, ".bss"))
+		return Obj6Bss;
+	if (!strncmp(name, ".init_array", 11))
+		return Obj6Init;
+	if (!strncmp(name, ".fini_array", 11))
+		return Obj6Fini;
+	return -1;
+}
+
+/* .section name, or the name alone: .data */
+static void
+dir_section(Source *src, char *p)
+{
+	char name[32];
+	int section;
+
+	strcpy(name, src->dir);
+	if (!strcmp(name, ".section"))
+		readtoken(&p, name, sizeof name);
+	section = sectionof(name);
+	if (section >= 0)
+		src->section = section;
+}
+
+static void
+dir_globl(Source *src, char *p)
+{
+	char name[MaxIdent];
+
+	/* one name or a comma-separated list */
+	for (;;) {
+		readtoken(&p, name, sizeof name);
+		if (!name[0])
+			die("'%s' needs a symbol name", src->dir);
+		if (strlen(name) >= sizeof src->out[0].label)
+			die("symbol name '%s' too long", name);
+		newdata(src->out, &src->n, src->maxstmts,
+			!strcmp(src->dir, ".weak") ? STMT_WEAK : STMT_GLOBL, src->section, name);
+		p = skipws(p);
+		if (*p != ',')
+			break;
+		p = skipws(p + 1);
+	}
+	if (*p && *p != ';' && *p != '#')
+		die("unexpected '%c' after %s", *p, src->dir);
+}
+
+static void
+dir_set(Source *src, char *p)
+{
+	char name[MaxIdent], *start;
+	Zexpr x;
+
+	readtoken(&p, name, sizeof name);
+	p = skipws(p);
+	if (!name[0] || *p != ',')
+		die("'%s' needs a name, a comma and a value or symbol", src->dir);
+	p++;
+	start = skipws(p);
+	zx_or(&p, &x);
+	if (x.complex || (x.sym[0] && x.nsym[0])) {
+		/* worked out once the code is laid out */
+		if (hasdot(start, (size_t)(p - start)))
+			die("'%s %s': '.' in an expression that waits for the layout", src->dir, name);
+		setdeferred(name, start, (size_t)(p - start));
+		p = skipws(p);
+		if (*p)
+			die("unexpected '%c' after '%s %s'", *p, src->dir, name);
+		return;
+	}
+	p = skipws(p);
+	if (*p)
+		die("unexpected '%c' after '%s %s'", *p, src->dir, name);
+	if (!x.sym[0]) {
+		/* a constant */
+		setconst(name, x.v);
+		if (finddeferred(name) != NULL)
+			setdeferred(name, start, strlen(start));
+		return;
+	}
+	addset(src, name, &x);
+}
+
+static void
+dir_space(Source *src, char *p)
+{
+	Stmt *st;
+	long amount = readint(&p);
+	if (amount < 0)
+		die("%s size must not be negative", src->dir);
+	st = newstmt(src, STMT_SPACE);
+	st->amount = amount;
+	st->bytes[0] = 0;
+	p = skipws(p);
+	if (*p)
+		die("unexpected '%c' after %s size", *p, src->dir);
+}
+
+/* .align/.balign N[, fill]: pad to a multiple of N.
+ * .p2align's N is the exponent. The fill defaults to 0. */
+static void
+dir_align(Source *src, char *p)
+{
+	Stmt *st;
+	Zexpr fill;
+	long amount = readint(&p);
+	if (!strcmp(src->dir, ".p2align")) {
+		if (amount < 0 || amount >= 31)
+			die(".p2align exponent must be between 0 and 30");
+		amount = 1L << amount;
+	}
+	if (amount <= 0 || (amount & (amount - 1)) != 0)
+		die("%s requires a positive power-of-two alignment", src->dir);
+	if (amount > 4096)
+		die("%s alignment exceeds 4096 bytes", src->dir);
+	st = newstmt(src, STMT_ALIGN);
+	st->amount = amount;
+	st->bytes[0] = 0;
+	p = skipws(p);
+	if (*p == ',') {
+		p = skipws(p + 1);
+		zx_expr(&p, &fill);
+		if (fill.sym[0] || fill.v < 0 || fill.v > 255)
+			die("%s fill must be a byte value", src->dir);
+		st->bytes[0] = (unsigned char)fill.v;
+		p = skipws(p);
+	}
+	if (*p)
+		die("unexpected '%c' after %s", *p, src->dir);
+}
+
+/*
+ * DWARF's compile-unit filename (STMT_LOC's own note
+ * in parse.h has the full story) - alef-cc's riscv64
+ * backend only ever emits the bare `.file "path"`
+ * form (no leading file-number, unlike real GNU as -
+ * this project's whole DWARF model is one file per
+ * compile unit, objfmt/dwarf.c's own "v1 - simplicity
+ * over size" note). Anything else (no quoted string
+ * at all, or a real GNU-numbered `.file N "name"`)
+ * degrades to the exact same "accept and skip the
+ * rest of the line" behavior `.file` already had
+ * before this captured anything - never a parse
+ * error, so no existing input (hand-written or
+ * GCC-emitted) can regress.
+ */
+static void
+dir_file(Source *src, char *p)
+{
+	if (*p == '"') {
+		unsigned char buf[1024];
+		int len = readstring(&p, buf, (int)sizeof buf - 1);
+
+		if (src->fileout != NULL && src->fileoutcap > 0 && (size_t)len < src->fileoutcap) {
+			memcpy(src->fileout, buf, (size_t)len);
+			src->fileout[len] = '\0';
+		}
+	}
+}
+
+/*
+ * The ORIGINAL .l source line the following
+ * instruction(s) came from (STMT_LOC's own note in
+ * parse.h) - alef-cc's riscv64 backend only ever
+ * emits `.loc N` (a bare integer): unlike `.file`,
+ * this directive never existed here before (any real
+ * input using it already died with "unknown
+ * directive" pre-existing this change), so there is
+ * no backward-compatibility need to also tolerate
+ * real GNU as's numbered `.loc fileno line ...` form.
+ */
+static void
+dir_loc(Source *src, char *p)
+{
+	Stmt *st;
+
+	st = newdata(src->out, &src->n, src->maxstmts, STMT_LOC, src->section, NULL);
+	st->srcline = readint(&p);
+	p = skipws(p);
+	if (*p)
+		die("unexpected '%c' after .loc line number", *p);
+}
+
+static void
+dir_byte(Source *src, char *p)
+{
+	Stmt *st;
+
+	st = newstmt(src, STMT_BYTES);
+	st->nbytes = 0;
+	for (;;) {
+		long v = readint(&p);
+		if (st->nbytes >= MaxDirectiveBytes)
+			die(".byte: too many bytes on one line (max %d)", MaxDirectiveBytes);
+		st->bytes[st->nbytes++] = (unsigned char)v;
+		p = skipws(p);
+		if (*p != ',')
+			break;
+		p = skipws(p + 1);
+	}
+	if (*p)
+		die("unexpected '%c' after .byte list", *p);
+}
+
+static void
+dir_word(Source *src, char *p)
+{
+	Stmt *st;
+	char name[MaxIdent];
+
+	st = newstmt(src, !strcmp(src->dir, ".word") ? STMT_WORD : STMT_QUAD);
+	readtoken(&p, name, sizeof name);
+	if (!name[0])
+		die("%s needs a symbol name", src->dir);
+	st->quadaddend = 0;
+	p = skipws(p);
+	if (*p == '+' || *p == '-')
+		st->quadaddend = readint(&p); /* readint() reads its own sign */
+	if (strlen(name) >= sizeof st->quadtarget)
+		die("symbol name '%s' too long", name);
+	strcpy(st->quadtarget, name);
+	p = skipws(p);
+	if (*p)
+		die("unexpected '%c' after .quad operand", *p);
+}
+
+/* `.ascii "a", "b"`; .asciz/.string end each string with a NUL */
+static void
+dir_ascii(Source *src, char *p)
+{
+	Stmt *st;
+	int z = strcmp(src->dir, ".ascii") != 0;
+
+	st = newstmt(src, STMT_BYTES);
+	st->nbytes = 0;
+	for (;;) {
+		st->nbytes += readstring(&p, st->bytes + st->nbytes, MaxDirectiveBytes - st->nbytes);
+		if (z) {
+			if (st->nbytes >= MaxDirectiveBytes)
+				die("%s string too long", src->dir);
+			st->bytes[st->nbytes++] = 0;
+		}
+		p = skipws(p);
+		if (*p != ',')
+			break;
+		p = skipws(p + 1);
+	}
+	if (*p)
+		die("unexpected '%c' after %s string", *p, src->dir);
+}
+
+/* `.rept N` ... `.endr` (see g_replay) */
+static void
+dir_rept(Source *src, char *p)
+{
+	Zexpr x;
+	char body[1 << 14], *q;
+	size_t blen = 0, k, total;
+	int depth = 1, startline = g_lineno;
+	char *rep;
+
+	zx_expr(&p, &x);
+	if (x.sym[0] || x.v < 0)
+		die(".rept needs a non-negative constant count");
+	while (nextline(src->f, &src->text, src->line, sizeof src->line)) {
+		g_lineno++;
+		q = skipws(src->line);
+		if (!strncmp(q, ".rept", 5) && (q[5] == 0 || isspace((unsigned char)q[5])))
+			depth++;
+		else if (!strncmp(q, ".endr", 5) && (q[5] == 0 || isspace((unsigned char)q[5])) &&
+			 --depth == 0)
+			break;
+		k = strlen(src->line);
+		if (k > 0 && src->line[k - 1] != '\n')
+			src->line[k++] = '\n';
+		if (blen + k >= sizeof body)
+			die(".rept body too long");
+		memcpy(body + blen, src->line, k);
+		blen += k;
+	}
+	if (depth != 0) {
+		g_lineno = startline;
+		die(".rept without .endr");
+	}
+	total = blen * (size_t)x.v + (g_replay ? g_replaylen - g_replaypos : 0);
+	rep = malloc(total + 1);
+	if (rep == NULL)
+		die("out of memory");
+	for (k = 0; k < (size_t)x.v; k++)
+		memcpy(rep + k * blen, body, blen);
+	if (g_replay) {
+		memcpy(rep + blen * (size_t)x.v, g_replay + g_replaypos, g_replaylen - g_replaypos);
+		free(g_replay);
+	}
+	g_replay = rep;
+	g_replaypos = 0;
+	g_replaylen = total;
+}
+
+/* `.macro name [param[, param...]]` ... `.endm` (see Macro) */
+static void
+dir_macro(Source *src, char *p)
+{
+	Macro *m;
+	char *q, *body = NULL;
+	size_t blen = 0, bcap = 0, k;
+	int depth = 1, startline = g_lineno;
+
+	if (g_nmacros >= MaxMacros)
+		die("too many macros (max %d)", MaxMacros);
+	m = &g_macros[g_nmacros];
+	readtoken(&p, m->name, sizeof m->name);
+	if (!m->name[0])
+		die(".macro needs a name");
+	if (findmacro(m->name))
+		die("macro '%s' redefined", m->name);
+	m->nparam = 0;
+	for (p = skipws(p); *p; p = skipws(p)) {
+		if (*p == ',') {
+			p++;
+			continue;
+		}
+		if (m->nparam >= MaxMacroParams)
+			die("macro '%s': too many parameters", m->name);
+		readtoken(&p, m->param[m->nparam], sizeof m->param[0]);
+		if (!m->param[m->nparam][0])
+			die("macro '%s': bad parameter at '%s'", m->name, p);
+		m->nparam++;
+	}
+	while (nextline(src->f, &src->text, src->line, sizeof src->line)) {
+		g_lineno++;
+		q = skipws(src->line);
+		if (!strncmp(q, ".macro", 6) && (q[6] == 0 || isspace((unsigned char)q[6])))
+			depth++;
+		else if (!strncmp(q, ".endm", 5) && (q[5] == 0 || isspace((unsigned char)q[5])) &&
+			 --depth == 0)
+			break;
+		k = strlen(src->line);
+		if (blen + k + 2 >= bcap && (body = realloc(body, bcap = (blen + k) * 2 + 256)) == NULL)
+			die("out of memory");
+		memcpy(body + blen, src->line, k);
+		blen += k;
+		if (k > 0 && src->line[k - 1] != '\n')
+			body[blen++] = '\n';
+	}
+	if (depth != 0) {
+		g_lineno = startline;
+		die(".macro without .endm");
+	}
+	m->body = body ? body : calloc(1, 1);
+	m->len = blen;
+	g_nmacros++;
+}
+
+/* `.include "file"`: its lines here, the file found from
+ * the current directory, next to this source, or in a -I
+ * directory */
+static void
+dir_include(Source *src, char *p)
+{
+	unsigned char name[512];
+	char path[1024];
+	FILE *inc;
+	char *buf = NULL;
+	long len;
+	int k;
+
+	(void)src;
+	k = readstring(&p, name, (int)sizeof name - 1);
+	name[k] = '\0';
+	p = skipws(p);
+	if (*p)
+		die("unexpected '%c' after .include", *p);
+	inc = openinclude((char *)name, path, sizeof path);
+	if (inc == NULL)
+		die("cannot open '%s' for .include", (char *)name);
+	fseek(inc, 0, SEEK_END);
+	len = ftell(inc);
+	fseek(inc, 0, SEEK_SET);
+	if (len < 0 || (buf = malloc((size_t)len + 2)) == NULL)
+		die("cannot read '%s'", (char *)name);
+	len = (long)fread(buf, 1, (size_t)len, inc);
+	fclose(inc);
+	if (len > 0 && buf[len - 1] != '\n')
+		buf[len++] = '\n';
+	replaybefore(buf, (size_t)len);
+	free(buf);
+}
+
+/* `.incbin "file"[, skip[, count]]`: the bytes of the
+ * file, from skip (0 if omitted) for count bytes (the
+ * rest of the file if count is omitted or 0). Found
+ * like .include. */
+static void
+dir_incbin(Source *src, char *p)
+{
+	unsigned char name[512];
+	char path[1024];
+	FILE *inc;
+	unsigned char *buf;
+	Zexpr num;
+	long filelen, skip = 0, count = 0, i;
+	int k;
+	Stmt *st = NULL;
+
+	k = readstring(&p, name, (int)sizeof name - 1);
+	name[k] = '\0';
+	p = skipws(p);
+	if (*p == ',') {
+		p = skipws(p + 1);
+		zx_expr(&p, &num);
+		if (num.sym[0])
+			die(".incbin skip must be a constant");
+		skip = num.v;
+		p = skipws(p);
+		if (*p == ',') {
+			p = skipws(p + 1);
+			zx_expr(&p, &num);
+			if (num.sym[0])
+				die(".incbin count must be a constant");
+			count = num.v;
+			p = skipws(p);
+		}
+	}
+	if (*p)
+		die("unexpected '%c' after .incbin", *p);
+	inc = openinclude((char *)name, path, sizeof path);
+	if (inc == NULL)
+		die("cannot open '%s' for .incbin", (char *)name);
+	if (fseek(inc, 0, SEEK_END) != 0 || (filelen = ftell(inc)) < 0)
+		die("cannot read '%s'", (char *)name);
+	if (skip < 0 || count < 0 || skip > filelen ||
+	    (count != 0 && skip + count > filelen))
+		die(".incbin skip %ld or count %ld invalid for '%s' (%ld bytes)",
+			skip, count, (char *)name, filelen);
+	if (count == 0)
+		count = filelen - skip;
+	if (count == 0) {
+		fclose(inc);
+		if (src->haslabel)
+			newstmt(src, STMT_LABEL);
+	} else if (fseek(inc, skip, SEEK_SET) != 0 ||
+		   (buf = malloc((size_t)count)) == NULL) {
+		die("cannot read '%s'", (char *)name);
+	} else {
+		if ((long)fread(buf, 1, (size_t)count, inc) != count)
+			die("cannot read '%s'", (char *)name);
+		fclose(inc);
+		for (i = 0; i < count; i++) {
+			if (st == NULL || st->nbytes >= MaxDirectiveBytes)
+				st = newstmt(src, STMT_BYTES);
+			src->haslabel = 0;
+			st->bytes[st->nbytes++] = buf[i];
+		}
+		free(buf);
+	}
+}
+
+/*
+ * `.relax off`: the jumps that follow stay as written,
+ * until `.relax on` - hand-written code whose layout
+ * counts (a table of JPs), inside code whose jumps the
+ * assembler may shorten (the compiler's, .RELAX).
+ */
+static void
+dir_relax(Source *src, char *p)
+{
+	char onoff[8];
+
+	readtoken(&p, onoff, sizeof onoff);
+	if (!strcmp(onoff, "off"))
+		src->norelax = 1;
+	else if (!strcmp(onoff, "on"))
+		src->norelax = 0;
+	else
+		die(".relax needs 'on' or 'off'");
+	p = skipws(p);
+	if (*p)
+		die("unexpected '%c' after .relax", *p);
+}
+
+/*
+ * The Zilog data directives: .db bytes and strings,
+ * .dw little-endian words - a constant, or a symbol
+ * plus a constant (a .word slot of its own).
+ */
+static void
+dir_db(Source *src, char *p)
+{
+	int words = src->dir[2] == 'w' || src->dir[4] == 'w';
+	Stmt *st = NULL;
+	Zexpr x;
+
+	for (;;) {
+		p = skipws(p);
+		if (!words && *p == '"') {
+			unsigned char s[MaxDirectiveBytes];
+			int k, len = readstring(&p, s, MaxDirectiveBytes);
+
+			for (k = 0; k < len; k++) {
+				if (st == NULL || st->kind != STMT_BYTES ||
+				    st->nbytes >= MaxDirectiveBytes)
+					st = newstmt(src, STMT_BYTES);
+				src->haslabel = 0;
+				st->bytes[st->nbytes++] = s[k];
+			}
+		} else {
+			/* `.` is this item's address, as `.ds` has it
+			 * for its size */
+			char expr[1024], *ep = expr;
+			size_t span = exprspan(p);
+
+			placeexpr(src, expr, sizeof expr, p, span);
+			zx_expr(&ep, &x);
+			if (*skipws(ep))
+				die("unexpected '%c' in expression", *skipws(ep));
+			p += span;
+			if (x.nsym[0]) {
+				st = newstmt(src, STMT_DIFF);
+				strcpy(st->quadtarget, x.sym);
+				strcpy(st->quadsub, x.nsym);
+				st->quadaddend = x.v;
+				st->amount = words ? 2 : 1;
+				src->haslabel = 0;
+				goto next_item;
+			}
+			if (x.sym[0] && !words)
+				die("%s: '%s' is an address, not a byte", src->dir, x.sym);
+			if (x.sym[0]) {
+				st = newstmt(src, STMT_WORD);
+				strcpy(st->quadtarget, x.sym);
+				st->quadaddend = x.v;
+			} else {
+				if (st == NULL || st->kind != STMT_BYTES ||
+				    st->nbytes + 2 > MaxDirectiveBytes)
+					st = newstmt(src, STMT_BYTES);
+				st->bytes[st->nbytes++] = (unsigned char)x.v;
+				if (words)
+					st->bytes[st->nbytes++] = (unsigned char)(x.v >> 8);
+			}
+			src->haslabel = 0;
+		}
+	next_item:
+		p = skipws(p);
+		if (*p != ',')
+			break;
+		p++;
+	}
+	if (*p)
+		die("unexpected '%c' after %s list", *p, src->dir);
+}
+
+/* .ds N[, fill]: N bytes, zero or fill.  N may count from the place
+ * itself - `.ds 0x78-(.-start)`, up to offset 0x78
+ * from start - and is then worked out as the code
+ * is laid out, a label left here standing for `.` */
+static void
+dir_ds(Source *src, char *p)
+{
+	Stmt *st;
+	Zexpr x;
+	char buf[1024], *q;
+	size_t len = strlen(p), i, k;
+	long fill = 0;
+	int depth = 0;
+
+	while (len > 0 && isspace((unsigned char)p[len - 1]))
+		len--;
+	/* `, fill`: the byte the space is filled with */
+	for (i = 0; i < len; i++) {
+		if (p[i] == '(')
+			depth++;
+		else if (p[i] == ')')
+			depth--;
+		else if (p[i] == ',' && depth == 0) {
+			char *fp = p + i + 1;
+			Zexpr fx;
+
+			zx_expr(&fp, &fx);
+			if (fx.sym[0] || fx.v < -128 || fx.v > 255 || *skipws(fp))
+				die("%s fill must be a byte value", src->dir);
+			fill = fx.v;
+			len = i;
+			while (len > 0 && isspace((unsigned char)p[len - 1]))
+				len--;
+			break;
+		}
+	}
+	k = placeexpr(src, buf, sizeof buf, p, len);
+	q = buf;
+	zx_or(&q, &x);
+	if (*skipws(q))
+		die("unexpected '%c' after %s size", *skipws(q), src->dir);
+	st = newstmt(src, STMT_SPACE);
+	st->bytes[0] = (unsigned char)fill;
+	if (x.complex || x.nsym[0]) {
+		st->amount = 0;
+		strcpy(st->quadtarget, setdeferred(NULL, buf, k));
+	} else {
+		if (x.sym[0] || x.v < 0)
+			die("%s needs a non-negative constant size", src->dir);
+		st->amount = x.v;
+	}
+}
+
+/* .org N[, fill]: offset N of this section */
+static void
+dir_org(Source *src, char *p)
+{
+	Stmt *st;
+	Zexpr x, fill;
+
+	zx_expr(&p, &x);
+	if (x.sym[0] || x.v < 0)
+		die(".org needs a non-negative constant offset");
+	fill.v = 0;
+	p = skipws(p);
+	if (*p == ',') {
+		p = skipws(p + 1);
+		zx_expr(&p, &fill);
+		if (fill.sym[0] || fill.v < -128 || fill.v > 255)
+			die(".org fill must be a byte value");
+	}
+	st = newstmt(src, STMT_ORG);
+	st->amount = x.v;
+	st->bytes[0] = (unsigned char)fill.v;
+	p = skipws(p);
+	if (*p)
+		die("unexpected '%c' after .org", *p);
+}
+
+/*
+ * musl's x86_64 .s uses .hidden/.type/@function/.size for ELF metadata.
+ * Static alef-ld does not need them yet - accept and skip the rest of the
+ * line.
+ */
+static void
+dir_skip(Source *src, char *p)
+{
+	(void)src;
+	(void)p;
+}
+
+static void
+dir_size(Source *src, char *p)
+{
+	if (sizeform(p, src->section, src->out, src->n, src->maxstmts))
+		src->n++;
+}
+
+/* .endr, .endm: their .rept or .macro reads up to them */
+static void
+dir_end(Source *src, char *p)
+{
+	(void)p;
+	die("'%s' without %s", src->dir, !strcmp(src->dir, ".endr") ? ".rept" : ".macro");
+}
+
+/* Every directive; the function has the line after its name. */
+static const struct {
+	const char *name;
+	void (*parse)(Source*, char*);
+} directives[] = {
+	{ ".phase", dir_phase },
+	{ ".dephase", dir_dephase },
+	{ ".section", dir_section }, { ".text", dir_section },
+	{ ".data", dir_section }, { ".bss", dir_section },
+	{ ".init_array", dir_section }, { ".fini_array", dir_section },
+	{ ".globl", dir_globl }, { ".global", dir_globl }, { ".weak", dir_globl },
+	{ ".set", dir_set }, { ".equ", dir_set },
+	{ ".zero", dir_space }, { ".space", dir_space }, { ".skip", dir_space },
+	{ ".align", dir_align }, { ".p2align", dir_align }, { ".balign", dir_align },
+	{ ".file", dir_file },
+	{ ".loc", dir_loc },
+	{ ".byte", dir_byte },
+	{ ".word", dir_word }, { ".quad", dir_word },
+	{ ".ascii", dir_ascii }, { ".asciz", dir_ascii }, { ".string", dir_ascii },
+	{ ".rept", dir_rept },
+	{ ".macro", dir_macro },
+	{ ".include", dir_include },
+	{ ".incbin", dir_incbin },
+	{ ".relax", dir_relax },
+	{ ".db", dir_db }, { ".defb", dir_db }, { ".dw", dir_db },
+	{ ".defw", dir_db },
+	{ ".ds", dir_ds }, { ".defs", dir_ds },
+	{ ".org", dir_org },
+	{ ".size", dir_size },
+	{ ".endr", dir_end }, { ".endm", dir_end },
+	{ ".hidden", dir_skip }, { ".type", dir_skip }, { ".local", dir_skip },
+	{ ".rodata", dir_skip }, { ".ident", dir_skip },
+	{ ".cfi_startproc", dir_skip }, { ".cfi_endproc", dir_skip },
+	{ ".cfi_def_cfa", dir_skip }, { ".cfi_offset", dir_skip },
+	{ ".cfi_undefined", dir_skip }, { ".cfi_remember_state", dir_skip },
+	{ ".cfi_restore_state", dir_skip }, { ".cfi_adjust_cfa_offset", dir_skip },
+};
+
+static void
+directive(Source *src, char *p)
+{
+	size_t i;
+
+	readtoken(&p, src->dir, sizeof src->dir);
+	for (i = 0; i < sizeof directives / sizeof directives[0]; i++)
+		if (!strcmp(directives[i].name, src->dir)) {
+			directives[i].parse(src, skipws(p));
+			return;
+		}
+	die("unknown directive '%s'", src->dir);
+}
+
+/* Strip line comments (; # //) and C block comments - not inside
+ * a "string" or a 'c' character constant - and the end of the line. */
+static void
+cutcomments(char *line)
+{
+	char *c;
+
+	for (c = line; *c; c++) {
+		if (*c == '"') {
+			for (c++; *c && *c != '"'; c++)
+				if (*c == '\\' && c[1])
+					c++;
+			if (!*c)
+				break;
+			continue;
+		}
+		if (*c == '\'' && c[1] && c[1] != '\\' && c[2] == '\'') {
+			c += 2;
+			continue;
+		}
+		if (*c == '\'' && c[1] == '\\' && c[2] && c[3] == '\'') {
+			c += 3;
+			continue;
+		}
+		if (*c == ';' || *c == '#') {
+			*c = '\0';
+			break;
+		}
+		if (c[0] == '/' && c[1] == '/') {
+			*c = '\0';
+			break;
+		}
+		if (c[0] == '/' && c[1] == '*') {
+			char *end = strstr(c + 2, "*/");
+			if (end) {
+				memmove(c, end + 2, strlen(end + 2) + 1);
+				c--;
+				continue;
+			}
+			*c = '\0';
+			break;
+		}
+	}
+	for (c = line + strlen(line); c > line && (c[-1] == '\n' || c[-1] == '\r'); c--)
+		;
+	*c = '\0';
+}
+
+/*
+ * GAS local numeric labels: `1:` / `2:	insn` (musl memcpy.s).
+ * Digits are not isidstart, so they are apart from the usual labels.
+ * What follows the label, or p when there is none.
+ */
+static char *
+numericlabel(Source *src, char *p)
+{
+	char *q = p;
+	size_t idn = 0;
+
+	while (isdigit((unsigned char)*q)) {
+		if (idn + 1 >= sizeof src->label)
+			die("identifier too long");
+		src->label[idn++] = *q++;
+	}
+	src->label[idn] = '\0';
+	q = skipws(q);
+	if (idn == 0 || *q != ':')
+		return p;
+	fb_rewrite_def(src->label, sizeof src->label);
+	src->haslabel = 1;
+	return skipws(q + 1);
+}
+
+/* label = p. An expression is a constant; .+N, a label N bytes from the
+ * location. */
+static void
+assignment(Source *src, char *p)
+{
+	Zexpr x;
+	char buf[1024], *q;
+	size_t len = strlen(p), k;
+
+	if (*p == '.' && !isidchar((unsigned char)p[1])) {
+		/* NAME = . / .+N / .-N: a label there */
+		int islabel;
+
+		q = skipws(p + 1);
+		islabel = *q == '\0';
+		x.v = 0;
+		if (*q == '+' || *q == '-') {
+			char *r = q;
+
+			zx_or(&r, &x);
+			islabel = !x.complex && !x.sym[0] && !*skipws(r);
+		}
+		if (islabel) {
+			addlabel(src, src->label, x.v);
+			return;
+		}
+	}
+	/* any other expression.  The place (`.`) in it
+	 * becomes a label of its own, left here */
+	while (len > 0 && isspace((unsigned char)p[len - 1]))
+		len--;
+	k = placeexpr(src, buf, sizeof buf, p, len);
+	q = buf;
+	zx_or(&q, &x);
+	q = skipws(q);
+	if (*q)
+		die("unexpected '%c' after '%s = ...'", *q, src->label);
+	if (x.complex || (x.sym[0] && x.nsym[0])) {
+		/* worked out once the code is laid out */
+		setdeferred(src->label, buf, k);
+		return;
+	}
+	if (x.sym[0]) {
+		/* NAME = symbol or symbol+N: another name
+		 * for that place (.set) */
+		addset(src, src->label, &x);
+		return;
+	}
+	setconst(src->label, x.v);
+	/* (used above as a value still to come) */
+	if (finddeferred(src->label) != NULL)
+		setdeferred(src->label, buf, k);
+}
+
+/* A label of .phase code: the number it stands for where the code runs,
+ * its place under another name. */
+static void
+phaselabel(Source *src)
+{
+	char expr[1024], phys[MaxIdent];
+
+	if (strlen(src->label) + sizeof PHASED >= sizeof phys)
+		die("label '%s' too long", src->label);
+	strcpy(phys, PHASED);
+	strcat(phys, src->label);
+	snprintf(expr, sizeof expr, "(%s)+(%s-%s)", g_phasebase, phys, g_phasestart);
+	setdeferred(src->label, expr, strlen(expr));
+	strcpy(src->label, phys);
+}
+
+/*
+ * The line's label, if it has one: what follows it.  NULL when the line
+ * was `NAME = expr`, done here.
+ *
+ * `.`-prefixed identifiers are real, legitimate label names too
+ * (native.c's own synthetic globals - ".float0", ".s3", ...), so a line
+ * that starts with a '.' is a directive only when no ':' follows the name.
+ */
+static char *
+linelabel(Source *src, char *p)
+{
+	char *q = p;
+	size_t idn = 0;
+
+	if (isdigit((unsigned char)*p))
+		return numericlabel(src, p);
+	if (!isidstart((unsigned char)*p))
+		return p;
+	while (isidchar((unsigned char)*q)) {
+		if (idn + 1 >= sizeof src->label)
+			die("identifier too long");
+		src->label[idn++] = *q++;
+	}
+	src->label[idn] = '\0';
+	q = skipws(q);
+	if (*q == '=' && q[1] != '=') {
+		assignment(src, skipws(q + 1));
+		return NULL;
+	}
+	if (*q != ':')
+		return p;
+	src->haslabel = 1;
+	if (g_phase)
+		phaselabel(src);
+	return skipws(q + 1);
+}
+
+/* `.` in an operand is the place of this instruction: it stands for the
+ * label of the instruction, which gets one when it has none. */
+static char *
+operanddots(Stmt *st, char *p)
+{
+	static char dotbuf[1024];
+	size_t i, k = 0, len = strlen(p);
+	int dots = 0;
+	char quote = 0;
+
+	for (i = 0; i < len; i++) {
+		if (quote) {
+			if (p[i] == quote)
+				quote = 0;
+		} else if (p[i] == '"' || p[i] == '\'') {
+			quote = p[i];
+		} else if (p[i] == '.' && (i == 0 || !isidchar((unsigned char)p[i - 1])) &&
+		    !isidchar((unsigned char)p[i + 1])) {
+			if (!st->label[0])
+				snprintf(st->label, sizeof st->label, "..here%d", g_anon++);
+			if (k + strlen(st->label) + 1 >= sizeof dotbuf)
+				die("operand too long");
+			strcpy(dotbuf + k, st->label);
+			k += strlen(st->label);
+			dots = 1;
+			continue;
+		}
+		if (k + 2 >= sizeof dotbuf)
+			die("operand too long");
+		dotbuf[k++] = p[i];
+	}
+	dotbuf[k] = '\0';
+	return dots ? dotbuf : p;
+}
+
+/* Reads a mnemonic into a statement of its own. */
+static Stmt *
+addinsn(Source *src, const char *label, char **pp, const char *what)
+{
+	Stmt *st;
+	char mnem[32], *c;
+
+	st = newdata(src->out, &src->n, src->maxstmts, STMT_INSN, src->section, label);
+	readtoken(pp, mnem, sizeof mnem);
+	if (!mnem[0])
+		die("expected a mnemonic%s", what);
+	if (strlen(mnem) >= sizeof st->mnemonic)
+		die("mnemonic '%s' too long", mnem);
+	strcpy(st->mnemonic, mnem);
+	for (c = st->mnemonic; *c; c++)
+		*c = (char)tolower((unsigned char)*c);
+	st->noperands = 0;
+	st->att = 0;
+	st->norelax = src->norelax;
+	*pp = skipws(*pp);
+	return st;
+}
+
+static int
+isprefix(const char *mnem)
+{
+	return !strcmp(mnem, "rep") || !strcmp(mnem, "repe") || !strcmp(mnem, "repz") ||
+		!strcmp(mnem, "repne") || !strcmp(mnem, "repnz") || !strcmp(mnem, "lock");
+}
+
+static void
+instruction(Source *src, char *p)
+{
+	Stmt *st;
+
+	st = addinsn(src, src->haslabel ? src->label : NULL, &p, "");
+	/*
+	 * `rep movsb` / `lock cmpxchg ...` on one line (musl memmove.s,
+	 * att_cmpxchg.s uses a newline): the prefix is its own 0-operand
+	 * insn, the rest of the line the following instruction.
+	 */
+	if (isprefix(st->mnemonic) && *p)
+		st = addinsn(src, NULL, &p, " after prefix");
+	st->att = *p && isattoperand(p);
+	if (!st->att)
+		p = operanddots(st, p);
+	while (*p) {
+		if (st->noperands >= MaxOperands)
+			die("too many operands (max %d)", MaxOperands);
+		memset(&st->operands[st->noperands], 0, sizeof st->operands[0]);
+		if (st->att)
+			parseoperand_att(&p, &st->operands[st->noperands++]);
+		else
+			parseoperand(&p, &st->operands[st->noperands++]);
+		p = skipws(p);
+		if (*p == ',') {
+			p = skipws(p + 1);
+			continue;
+		}
+		if (*p)
+			die("unexpected '%c' after operand", *p);
+	}
+	if (st->att) {	/* AT&T is source,dest: the tables are dest,source */
+		int a, b;
+		Operand tmp;
+
+		for (a = 0, b = st->noperands - 1; a < b; a++, b--) {
+			tmp = st->operands[a];
+			st->operands[a] = st->operands[b];
+			st->operands[b] = tmp;
+		}
+	}
+}
+
+/* a relative jump to a label of .phase code aims at the place the
+ * label is, not at the number it stands for */
+static void
+phasejumps(Source *src)
+{
+	int i, k;
+
+	for (i = 0; i < src->n; i++) {
+		Stmt *st = &src->out[i];
+
+		if (st->kind != STMT_INSN || (strncmp(st->mnemonic, "jr", 2) != 0 &&
+		    strncmp(st->mnemonic, "djnz", 4) != 0))
+			continue;
+		for (k = 0; k < st->noperands; k++) {
+			Operand *op = &st->operands[k];
+			char phys[MaxIdent];
+			int j;
+
+			if (op->kind != OP_LABEL || strcmp(op->sublabel, AS_ABSZERO) != 0 ||
+			    strlen(op->u.label) + sizeof PHASED >= sizeof phys)
+				continue;
+			strcpy(phys, PHASED);
+			strcat(phys, op->u.label);
+			for (j = 0; j < src->n; j++)
+				if (src->out[j].label[0] && !strcmp(src->out[j].label, phys))
+					break;
+			if (j == src->n)
+				continue;
+			strcpy(op->u.label, phys);
+			op->sublabel[0] = '\0';
+		}
+	}
+}
+
+/* One line: a label, then a directive, a macro use or an instruction. */
+static void
+parseline(Source *src)
+{
+	char name[MaxIdent], *p, *q;
+	Macro *m;
+
+	cutcomments(src->line);
+	src->haslabel = 0;
+	p = skipws(src->line);
+	if (!*p || (p = linelabel(src, p)) == NULL)
+		return;
+	if (!*p) {
+		addlabel(src, src->label, 0);
+		return;
+	}
+	if (*p == '.') {
+		directive(src, p);
+		return;
+	}
+	q = p;
+	readtoken(&q, name, sizeof name);
+	if ((m = findmacro(name)) != NULL) {
+		/* a macro use: its label first, then its lines */
+		if (src->haslabel)
+			addlabel(src, src->label, 0);
+		expandmacro(m, q);
+		return;
+	}
+	instruction(src, p);
+}
+
 static int
 parse_source(const char *path, FILE *f, const char *text,
 	const TabReg *regs, int nregs, Stmt *out, int maxstmts,
 	char *fileout, size_t fileoutcap)
 {
-	char line[1024];
-	int n = 0;
-	int cursection = Obj6Code;	/* .data/.text switches this - default matches every .s file written before they existed */
-	int norelax = 0;		/* `.relax off` in force */
+	Source src;
 
+	memset(&src, 0, sizeof src);
+	src.f = f;
+	src.text = text;
+	src.section = Obj6Code;	/* of every .s file written before the others existed */
+	src.out = out;
+	src.maxstmts = maxstmts;
+	src.fileout = fileout;
+	src.fileoutcap = fileoutcap;
 	g_path = path;
 	g_regs = regs;
 	g_nregs = nregs;
@@ -1773,1149 +2959,12 @@ parse_source(const char *path, FILE *f, const char *text,
 
 	prescanconsts(f, text);
 	g_lineno = 0;
-	while (nextline(f, &text, line, sizeof line)) {
-		char *p = line;
-		char *c;
-		char label[MaxIdent];
-		int haslabel = 0;
-
+	while (nextline(src.f, &src.text, src.line, sizeof src.line)) {
 		g_lineno++;
-		/* Strip line comments (; # //) and C block comments - not inside
-		 * a "string" or a 'c' character constant. */
-		for (c = line; *c; c++) {
-			if (*c == '"') {
-				for (c++; *c && *c != '"'; c++)
-					if (*c == '\\' && c[1])
-						c++;
-				if (!*c)
-					break;
-				continue;
-			}
-			if (*c == '\'' && c[1] && c[1] != '\\' && c[2] == '\'') {
-				c += 2;
-				continue;
-			}
-			if (*c == '\'' && c[1] == '\\' && c[2] && c[3] == '\'') {
-				c += 3;
-				continue;
-			}
-			if (*c == ';' || *c == '#') {
-				*c = '\0';
-				break;
-			}
-			if (c[0] == '/' && c[1] == '/') {
-				*c = '\0';
-				break;
-			}
-			if (c[0] == '/' && c[1] == '*') {
-				char *end = strstr(c + 2, "*/");
-				if (end) {
-					memmove(c, end + 2, strlen(end + 2) + 1);
-					c--;
-					continue;
-				}
-				*c = '\0';
-				break;
-			}
-		}
-		while (*p && (p[strlen(p) - 1] == '\n' || p[strlen(p) - 1] == '\r'))
-			p[strlen(p) - 1] = '\0';
-
-		p = skipws(p);
-		if (!*p)
-			continue;
-
-		/*
-		 * GAS local numeric labels: `1:` / `2:	insn` (musl memcpy.s).
-		 * Digits are not isidstart, so handle them before the usual
-		 * identifier-label path.
-		 */
-		if (isdigit((unsigned char)*p)) {
-			char *save = p;
-			size_t idn = 0;
-
-			while (isdigit((unsigned char)*p)) {
-				if (idn + 1 >= sizeof label)
-					die("identifier too long");
-				label[idn++] = *p++;
-			}
-			label[idn] = '\0';
-			p = skipws(p);
-			if (*p == ':') {
-				fb_rewrite_def(label, sizeof label);
-				haslabel = 1;
-				p = skipws(p + 1);
-				if (!*p) {
-					if (n >= maxstmts)
-						die("too many statements (max %d)", maxstmts);
-					out[n].kind = STMT_LABEL;
-					out[n].labeladd = 0;
-					out[n].lineno = g_lineno;
-					out[n].section = cursection;
-					strcpy(out[n].label, label);
-					n++;
-					continue;
-				}
-			} else
-				p = save;
-		}
-
-		/*
-		 * `.`-prefixed identifiers are real, legitimate label names
-		 * too (native.c's own synthetic globals - ".float0", ".s3",
-		 * ...) - a real, confirmed bug found running the implementation against
-		 * real compiler output: excluding a leading '.' here on the
-		 * assumption "a directive line always starts with '.', so
-		 * skip straight to directive dispatch" broke every such label
-		 * (".float0:" read as the unknown directive ".float0" instead
-		 * of a label definition). Read the identifier - isidchar()
-		 * already allows '.' - and check for a trailing ':' FIRST;
-		 * only a non-label ('.'-leading, no colon) falls through to
-		 * the directive dispatch below, via the same `p = save` reset
-		 * the "not actually a label" case already used.
-		 */
-		if (isidstart((unsigned char)*p) && !haslabel) {
-			char *save = p;
-			char *idp = p;
-			size_t idn = 0;
-
-			while (isidchar((unsigned char)*idp)) {
-				if (idn + 1 >= sizeof label)
-					die("identifier too long");
-				label[idn++] = *idp++;
-			}
-			label[idn] = '\0';
-			idp = skipws(idp);
-			if (*idp == ':') {
-				haslabel = 1;
-				if (g_phase) {
-					char text[1024], phys[MaxIdent];
-
-					if (strlen(label) + sizeof PHASED >= sizeof phys)
-						die("label '%s' too long", label);
-					strcpy(phys, PHASED);
-					strcat(phys, label);
-					snprintf(text, sizeof text, "(%s)+(%s-%s)", g_phasebase, phys, g_phasestart);
-					setdeferred(label, text, strlen(text));
-					strcpy(label, phys);
-				}
-				p = skipws(idp + 1);
-				if (!*p) {
-					if (n >= maxstmts)
-						die("too many statements (max %d)", maxstmts);
-					out[n].kind = STMT_LABEL;
-					out[n].labeladd = 0;
-					out[n].lineno = g_lineno;
-					out[n].section = cursection;
-					strcpy(out[n].label, label);
-					n++;
-					continue;
-				}
-			} else if (*idp == '=' && idp[1] != '=') {
-				/* NAME = expr: a constant; NAME = .+N: a label N
-				 * bytes from the location */
-				Zexpr x;
-
-				p = skipws(idp + 1);
-				if (*p == '.' && !isidchar((unsigned char)p[1])) {
-					/* NAME = . / .+N / .-N: a label there */
-					char *q = skipws(p + 1);
-					int islabel = *q == '\0';
-
-					x.v = 0;
-					if (*q == '+' || *q == '-') {
-						char *r = q;
-
-						zx_or(&r, &x);
-						islabel = !x.complex && !x.sym[0] && !*skipws(r);
-					}
-					if (islabel) {
-						if (n >= maxstmts)
-							die("too many statements (max %d)", maxstmts);
-						out[n].kind = STMT_LABEL;
-						out[n].labeladd = x.v;
-						out[n].lineno = g_lineno;
-						out[n].section = cursection;
-						strcpy(out[n].label, label);
-						n++;
-						continue;
-					}
-				}
-				{
-					/* any other expression.  The place (`.`) in it
-					 * becomes a label of its own, left here */
-					char buf[1024], here[MaxIdent], *q;
-					size_t len = strlen(p), i, k = 0;
-
-					while (len > 0 && isspace((unsigned char)p[len - 1]))
-						len--;
-					here[0] = '\0';
-					for (i = 0; i < len; i++) {
-						if (p[i] == '.' && (i == 0 || !isidchar((unsigned char)p[i - 1])) &&
-						    (i + 1 == len || !isidchar((unsigned char)p[i + 1]))) {
-							if (!here[0]) {
-								snprintf(here, sizeof here, "..here%d", g_anon++);
-								if (n >= maxstmts)
-									die("too many statements (max %d)", maxstmts);
-								out[n].kind = STMT_LABEL;
-								out[n].labeladd = 0;
-								out[n].lineno = g_lineno;
-								out[n].section = cursection;
-								strcpy(out[n].label, here);
-								n++;
-							}
-							if (k + strlen(here) + 1 >= sizeof buf)
-								die("expression too long");
-							strcpy(buf + k, here);
-							k += strlen(here);
-							continue;
-						}
-						if (k + 2 >= sizeof buf)
-							die("expression too long");
-						buf[k++] = p[i];
-					}
-					buf[k] = '\0';
-					q = buf;
-					zx_or(&q, &x);
-					q = skipws(q);
-					if (*q)
-						die("unexpected '%c' after '%s = ...'", *q, label);
-					if (x.complex || (x.sym[0] && x.nsym[0])) {
-						/* worked out once the code is laid out */
-						setdeferred(label, buf, k);
-						continue;
-					}
-					if (x.sym[0]) {
-						/* NAME = symbol or symbol+N: another name
-						 * for that place (.set) */
-						if (n >= maxstmts)
-							die("too many statements (max %d)", maxstmts);
-						out[n].kind = STMT_SET;
-						out[n].lineno = g_lineno;
-						out[n].quadaddend = x.v;
-						strcpy(out[n].label, label);
-						strcpy(out[n].quadtarget, x.sym);
-						n++;
-						continue;
-					}
-					setconst(label, x.v);
-					/* (used above as a value still to come) */
-					if (finddeferred(label) != NULL)
-						setdeferred(label, buf, k);
-				}
-				continue;
-			} else {
-				p = save;
-			}
-		}
-
-		if (*p == '.') {
-			char dir[32];
-
-			readtoken(&p, dir, sizeof dir);
-			p = skipws(p);
-
-			if (!strcmp(dir, ".phase")) {
-				size_t len = strlen(p);
-
-				if (g_phase)
-					die(".phase inside .phase");
-				while (len > 0 && isspace((unsigned char)p[len - 1]))
-					len--;
-				if (len == 0 || len >= sizeof g_phasebase)
-					die(".phase needs the address the code will run at");
-				memcpy(g_phasebase, p, len);
-				g_phasebase[len] = '\0';
-				if (hasdot(g_phasebase, len))
-					die(".phase: '.' in the address");
-				snprintf(g_phasestart, sizeof g_phasestart, "..phase%d", g_anon++);
-				if (n >= maxstmts)
-					die("too many statements (max %d)", maxstmts);
-				out[n].kind = STMT_LABEL;
-				out[n].labeladd = 0;
-				out[n].lineno = g_lineno;
-				out[n].section = cursection;
-				strcpy(out[n].label, g_phasestart);
-				n++;
-				g_phase = 1;
-				p += strlen(p);
-			} else if (!strcmp(dir, ".dephase")) {
-				if (!g_phase)
-					die(".dephase without .phase");
-				g_phase = 0;
-			} else if (!strcmp(dir, ".data")) {
-				cursection = Obj6Data;
-			} else if (!strcmp(dir, ".text")) {
-				cursection = Obj6Code;
-			} else if (!strcmp(dir, ".bss")) {
-				cursection = Obj6Bss;
-			} else if (!strcmp(dir, ".init_array")) {
-				cursection = Obj6Init;
-			} else if (!strcmp(dir, ".fini_array")) {
-				cursection = Obj6Fini;
-			} else if (!strcmp(dir, ".section")) {
-				char section[32];
-
-				readtoken(&p, section, sizeof section);
-				if (!strcmp(section, ".text")) cursection = Obj6Code;
-				else if (!strcmp(section, ".data")) cursection = Obj6Data;
-				else if (!strncmp(section, ".rodata", 7)) cursection = Obj6Rodata;
-				else if (!strcmp(section, ".bss")) cursection = Obj6Bss;
-				else if (!strncmp(section, ".init_array", 11)) cursection = Obj6Init;
-				else if (!strncmp(section, ".fini_array", 11)) cursection = Obj6Fini;
-				else {
-					/* Metadata/debug sections have no runtime payload in Obj6. */
-					p = "";
-					continue;
-				}
-				p = "";
-			} else if (!strcmp(dir, ".globl") || !strcmp(dir, ".global") ||
-				   !strcmp(dir, ".weak")) {
-				char name[MaxIdent];
-
-				/* one name or a comma-separated list */
-				for (;;) {
-					readtoken(&p, name, sizeof name);
-					if (!name[0])
-						die("'%s' needs a symbol name", dir);
-					if (n >= maxstmts)
-						die("too many statements (max %d)", maxstmts);
-					out[n].kind = !strcmp(dir, ".weak") ? STMT_WEAK : STMT_GLOBL;
-					out[n].lineno = g_lineno;
-					if (strlen(name) >= sizeof out[n].label)
-						die("symbol name '%s' too long", name);
-					strcpy(out[n].label, name);
-					n++;
-					p = skipws(p);
-					if (*p != ',')
-						break;
-					p = skipws(p + 1);
-				}
-				if (*p && *p != ';' && *p != '#')
-					die("unexpected '%c' after %s", *p, dir);
-			} else if (!strcmp(dir, ".size") && sizeform(p, cursection, out, n, maxstmts)) {
-				n++;
-				p = "";
-			} else if (!strcmp(dir, ".hidden") || !strcmp(dir, ".type") ||
-				   !strcmp(dir, ".size") || !strcmp(dir, ".local") ||
-				   !strcmp(dir, ".rodata") ||
-				   !strcmp(dir, ".ident") ||
-				   !strcmp(dir, ".cfi_startproc") || !strcmp(dir, ".cfi_endproc") ||
-				   !strcmp(dir, ".cfi_def_cfa") || !strcmp(dir, ".cfi_offset") ||
-				   !strcmp(dir, ".cfi_undefined") || !strcmp(dir, ".cfi_remember_state") ||
-				   !strcmp(dir, ".cfi_restore_state") || !strcmp(dir, ".cfi_adjust_cfa_offset")) {
-				/*
-				 * musl's x86_64 .s uses .hidden/.type/@function/.size
-				 * for ELF metadata. Static alef-ld does not need them
-				 * yet - accept and skip the rest of the line.
-				 */
-				p = "";
-			} else if (!strcmp(dir, ".set") || !strcmp(dir, ".equ")) {
-				char name[MaxIdent], target[MaxIdent];
-				Zexpr x;
-
-				readtoken(&p, name, sizeof name);
-				p = skipws(p);
-				if (!name[0] || *p != ',')
-					die("'%s' needs a name, a comma and a value or symbol", dir);
-				p++;
-				{
-					char *start = skipws(p);
-
-					zx_or(&p, &x);
-					if (x.complex || (x.sym[0] && x.nsym[0])) {
-						/* worked out once the code is laid out */
-						if (hasdot(start, (size_t)(p - start)))
-							die("'%s %s': '.' in an expression that waits for the layout", dir, name);
-						setdeferred(name, start, (size_t)(p - start));
-						p = skipws(p);
-						if (*p)
-							die("unexpected '%c' after '%s %s'", *p, dir, name);
-						continue;
-					}
-					p = skipws(p);
-					if (*p)
-						die("unexpected '%c' after '%s %s'", *p, dir, name);
-					if (!x.sym[0]) {
-						/* a constant */
-						setconst(name, x.v);
-						if (finddeferred(name) != NULL)
-							setdeferred(name, start, strlen(start));
-						continue;
-					}
-				}
-				strcpy(target, x.sym);
-				if (n >= maxstmts)
-					die("too many statements (max %d)", maxstmts);
-				out[n].kind = STMT_SET;
-				out[n].lineno = g_lineno;
-				out[n].quadaddend = x.v;
-				strcpy(out[n].label, name);
-				strcpy(out[n].quadtarget, target);
-				n++;
-			} else if (!strcmp(dir, ".zero") || !strcmp(dir, ".space") || !strcmp(dir, ".skip")) {
-				Stmt *st;
-				long amount = readint(&p);
-				if (amount < 0)
-					die("%s size must not be negative", dir);
-				if (n >= maxstmts)
-					die("too many statements (max %d)", maxstmts);
-				st = &out[n++];
-				st->kind = STMT_SPACE;
-				st->lineno = g_lineno;
-				st->section = cursection;
-				st->amount = amount;
-				st->label[0] = '\0';
-				st->quadtarget[0] = '\0';
-				st->bytes[0] = 0;
-				if (haslabel)
-					strcpy(st->label, label);
-				p = skipws(p);
-				if (*p)
-					die("unexpected '%c' after %s size", *p, dir);
-			} else if (!strcmp(dir, ".align") || !strcmp(dir, ".p2align") ||
-				   !strcmp(dir, ".balign")) {
-				/* .align/.balign N[, fill]: pad to a multiple of N.
-				 * .p2align's N is the exponent. The fill defaults to 0. */
-				Stmt *st;
-				Zexpr fill;
-				long amount = readint(&p);
-				if (!strcmp(dir, ".p2align")) {
-					if (amount < 0 || amount >= 31)
-						die(".p2align exponent must be between 0 and 30");
-					amount = 1L << amount;
-				}
-				if (amount <= 0 || (amount & (amount - 1)) != 0)
-					die("%s requires a positive power-of-two alignment", dir);
-				if (amount > 4096)
-					die("%s alignment exceeds 4096 bytes", dir);
-				if (n >= maxstmts)
-					die("too many statements (max %d)", maxstmts);
-				st = &out[n++];
-				st->kind = STMT_ALIGN;
-				st->lineno = g_lineno;
-				st->section = cursection;
-				st->amount = amount;
-				st->bytes[0] = 0;
-				st->label[0] = '\0';
-				if (haslabel)
-					strcpy(st->label, label);
-				p = skipws(p);
-				if (*p == ',') {
-					p = skipws(p + 1);
-					zx_expr(&p, &fill);
-					if (fill.sym[0] || fill.v < 0 || fill.v > 255)
-						die("%s fill must be a byte value", dir);
-					st->bytes[0] = (unsigned char)fill.v;
-					p = skipws(p);
-				}
-				if (*p)
-					die("unexpected '%c' after %s", *p, dir);
-			} else if (!strcmp(dir, ".file")) {
-				/*
-				 * DWARF's compile-unit filename (STMT_LOC's own note
-				 * in parse.h has the full story) - alef-cc's riscv64
-				 * backend only ever emits the bare `.file "path"`
-				 * form (no leading file-number, unlike real GNU as -
-				 * this project's whole DWARF model is one file per
-				 * compile unit, objfmt/dwarf.c's own "v1 - simplicity
-				 * over size" note). Anything else (no quoted string
-				 * at all, or a real GNU-numbered `.file N "name"`)
-				 * degrades to the exact same "accept and skip the
-				 * rest of the line" behavior `.file` already had
-				 * before this captured anything - never a parse
-				 * error, so no existing input (hand-written or
-				 * GCC-emitted) can regress.
-				 */
-				if (*p == '"') {
-					unsigned char buf[1024];
-					int len = readstring(&p, buf, (int)sizeof buf - 1);
-
-					if (fileout != NULL && fileoutcap > 0 && (size_t)len < fileoutcap) {
-						memcpy(fileout, buf, (size_t)len);
-						fileout[len] = '\0';
-					}
-				}
-				p = "";
-			} else if (!strcmp(dir, ".loc")) {
-				/*
-				 * The ORIGINAL .l source line the following
-				 * instruction(s) came from (STMT_LOC's own note in
-				 * parse.h) - alef-cc's riscv64 backend only ever
-				 * emits `.loc N` (a bare integer): unlike `.file`,
-				 * this directive never existed here before (any real
-				 * input using it already died with "unknown
-				 * directive" pre-existing this change), so there is
-				 * no backward-compatibility need to also tolerate
-				 * real GNU as's numbered `.loc fileno line ...` form.
-				 */
-				if (n >= maxstmts)
-					die("too many statements (max %d)", maxstmts);
-				out[n].kind = STMT_LOC;
-				out[n].lineno = g_lineno;
-				out[n].section = cursection;
-				out[n].srcline = readint(&p);
-				n++;
-				p = skipws(p);
-				if (*p)
-					die("unexpected '%c' after .loc line number", *p);
-			} else if (!strcmp(dir, ".byte")) {
-				Stmt *st;
-
-				if (n >= maxstmts)
-					die("too many statements (max %d)", maxstmts);
-				st = &out[n++];
-				st->kind = STMT_BYTES;
-				st->lineno = g_lineno;
-				st->section = cursection;
-				st->label[0] = '\0';
-				if (haslabel)
-					strcpy(st->label, label);
-				st->nbytes = 0;
-				for (;;) {
-					long v = readint(&p);
-					if (st->nbytes >= MaxDirectiveBytes)
-						die(".byte: too many bytes on one line (max %d)", MaxDirectiveBytes);
-					st->bytes[st->nbytes++] = (unsigned char)v;
-					p = skipws(p);
-					if (*p != ',')
-						break;
-					p = skipws(p + 1);
-				}
-				if (*p)
-					die("unexpected '%c' after .byte list", *p);
-			} else if (!strcmp(dir, ".word") || !strcmp(dir, ".quad")) {
-				Stmt *st;
-				char name[MaxIdent];
-
-				if (n >= maxstmts)
-					die("too many statements (max %d)", maxstmts);
-				st = &out[n++];
-				st->kind = !strcmp(dir, ".word") ? STMT_WORD : STMT_QUAD;
-				st->lineno = g_lineno;
-				st->section = cursection;
-				st->label[0] = '\0';
-				if (haslabel)
-					strcpy(st->label, label);
-				readtoken(&p, name, sizeof name);
-				if (!name[0])
-					die("%s needs a symbol name", dir);
-				st->quadaddend = 0;
-				p = skipws(p);
-				if (*p == '+' || *p == '-')
-					st->quadaddend = readint(&p); /* readint() reads its own sign */
-				if (strlen(name) >= sizeof st->quadtarget)
-					die("symbol name '%s' too long", name);
-				strcpy(st->quadtarget, name);
-				p = skipws(p);
-				if (*p)
-					die("unexpected '%c' after .quad operand", *p);
-			} else if (!strcmp(dir, ".ascii") || !strcmp(dir, ".asciz") || !strcmp(dir, ".string")) {
-				/* `.ascii "a", "b"`; .asciz/.string end each string with a NUL */
-				Stmt *st;
-				int z = strcmp(dir, ".ascii") != 0;
-
-				if (n >= maxstmts)
-					die("too many statements (max %d)", maxstmts);
-				st = &out[n++];
-				st->kind = STMT_BYTES;
-				st->lineno = g_lineno;
-				st->section = cursection;
-				st->label[0] = '\0';
-				if (haslabel)
-					strcpy(st->label, label);
-				st->nbytes = 0;
-				for (;;) {
-					st->nbytes += readstring(&p, st->bytes + st->nbytes, MaxDirectiveBytes - st->nbytes);
-					if (z) {
-						if (st->nbytes >= MaxDirectiveBytes)
-							die("%s string too long", dir);
-						st->bytes[st->nbytes++] = 0;
-					}
-					p = skipws(p);
-					if (*p != ',')
-						break;
-					p = skipws(p + 1);
-				}
-				if (*p)
-					die("unexpected '%c' after %s string", *p, dir);
-			} else if (!strcmp(dir, ".rept")) {
-				/* `.rept N` ... `.endr` (see g_replay) */
-				Zexpr x;
-				char body[1 << 14], *q;
-				size_t blen = 0, k, total;
-				int depth = 1, startline = g_lineno;
-				char *rep;
-
-				zx_expr(&p, &x);
-				if (x.sym[0] || x.v < 0)
-					die(".rept needs a non-negative constant count");
-				while (nextline(f, &text, line, sizeof line)) {
-					g_lineno++;
-					q = skipws(line);
-					if (!strncmp(q, ".rept", 5) && (q[5] == 0 || isspace((unsigned char)q[5])))
-						depth++;
-					else if (!strncmp(q, ".endr", 5) && (q[5] == 0 || isspace((unsigned char)q[5])) &&
-						 --depth == 0)
-						break;
-					k = strlen(line);
-					if (k > 0 && line[k - 1] != '\n')
-						line[k++] = '\n';
-					if (blen + k >= sizeof body)
-						die(".rept body too long");
-					memcpy(body + blen, line, k);
-					blen += k;
-				}
-				if (depth != 0) {
-					g_lineno = startline;
-					die(".rept without .endr");
-				}
-				total = blen * (size_t)x.v + (g_replay ? g_replaylen - g_replaypos : 0);
-				rep = malloc(total + 1);
-				if (rep == NULL)
-					die("out of memory");
-				for (k = 0; k < (size_t)x.v; k++)
-					memcpy(rep + k * blen, body, blen);
-				if (g_replay) {
-					memcpy(rep + blen * (size_t)x.v, g_replay + g_replaypos, g_replaylen - g_replaypos);
-					free(g_replay);
-				}
-				g_replay = rep;
-				g_replaypos = 0;
-				g_replaylen = total;
-				p = "";
-			} else if (!strcmp(dir, ".endr")) {
-				die("'.endr' without .rept");
-			} else if (!strcmp(dir, ".macro")) {
-				/* `.macro name [param[, param...]]` ... `.endm` (see Macro) */
-				Macro *m;
-				char *q, *body = NULL;
-				size_t blen = 0, bcap = 0, k;
-				int depth = 1, startline = g_lineno;
-
-				if (g_nmacros >= MaxMacros)
-					die("too many macros (max %d)", MaxMacros);
-				m = &g_macros[g_nmacros];
-				readtoken(&p, m->name, sizeof m->name);
-				if (!m->name[0])
-					die(".macro needs a name");
-				if (findmacro(m->name))
-					die("macro '%s' redefined", m->name);
-				m->nparam = 0;
-				for (p = skipws(p); *p; p = skipws(p)) {
-					if (*p == ',') {
-						p++;
-						continue;
-					}
-					if (m->nparam >= MaxMacroParams)
-						die("macro '%s': too many parameters", m->name);
-					readtoken(&p, m->param[m->nparam], sizeof m->param[0]);
-					if (!m->param[m->nparam][0])
-						die("macro '%s': bad parameter at '%s'", m->name, p);
-					m->nparam++;
-				}
-				while (nextline(f, &text, line, sizeof line)) {
-					g_lineno++;
-					q = skipws(line);
-					if (!strncmp(q, ".macro", 6) && (q[6] == 0 || isspace((unsigned char)q[6])))
-						depth++;
-					else if (!strncmp(q, ".endm", 5) && (q[5] == 0 || isspace((unsigned char)q[5])) &&
-						 --depth == 0)
-						break;
-					k = strlen(line);
-					if (blen + k + 2 >= bcap && (body = realloc(body, bcap = (blen + k) * 2 + 256)) == NULL)
-						die("out of memory");
-					memcpy(body + blen, line, k);
-					blen += k;
-					if (k > 0 && line[k - 1] != '\n')
-						body[blen++] = '\n';
-				}
-				if (depth != 0) {
-					g_lineno = startline;
-					die(".macro without .endm");
-				}
-				m->body = body ? body : calloc(1, 1);
-				m->len = blen;
-				g_nmacros++;
-				p = "";
-			} else if (!strcmp(dir, ".endm")) {
-				die("'.endm' without .macro");
-			} else if (!strcmp(dir, ".include")) {
-				/* `.include "file"`: its lines here, the file found from
-				 * the current directory, next to this source, or in a -I
-				 * directory */
-				unsigned char name[512];
-				char path[1024];
-				FILE *inc;
-				char *buf = NULL;
-				long len;
-				int k;
-
-				k = readstring(&p, name, (int)sizeof name - 1);
-				name[k] = '\0';
-				p = skipws(p);
-				if (*p)
-					die("unexpected '%c' after .include", *p);
-				inc = openinclude((char *)name, path, sizeof path);
-				if (inc == NULL)
-					die("cannot open '%s' for .include", (char *)name);
-				fseek(inc, 0, SEEK_END);
-				len = ftell(inc);
-				fseek(inc, 0, SEEK_SET);
-				if (len < 0 || (buf = malloc((size_t)len + 2)) == NULL)
-					die("cannot read '%s'", (char *)name);
-				len = (long)fread(buf, 1, (size_t)len, inc);
-				fclose(inc);
-				if (len > 0 && buf[len - 1] != '\n')
-					buf[len++] = '\n';
-				replaybefore(buf, (size_t)len);
-				free(buf);
-				p = "";
-			} else if (!strcmp(dir, ".incbin")) {
-				/* `.incbin "file"[, skip[, count]]`: the bytes of the
-				 * file, from skip (0 if omitted) for count bytes (the
-				 * rest of the file if count is omitted or 0). Found
-				 * like .include. */
-				unsigned char name[512];
-				char path[1024];
-				FILE *inc;
-				unsigned char *buf;
-				Zexpr num;
-				long filelen, skip = 0, count = 0, i;
-				int k;
-				Stmt *st = NULL;
-
-				k = readstring(&p, name, (int)sizeof name - 1);
-				name[k] = '\0';
-				p = skipws(p);
-				if (*p == ',') {
-					p = skipws(p + 1);
-					zx_expr(&p, &num);
-					if (num.sym[0])
-						die(".incbin skip must be a constant");
-					skip = num.v;
-					p = skipws(p);
-					if (*p == ',') {
-						p = skipws(p + 1);
-						zx_expr(&p, &num);
-						if (num.sym[0])
-							die(".incbin count must be a constant");
-						count = num.v;
-						p = skipws(p);
-					}
-				}
-				if (*p)
-					die("unexpected '%c' after .incbin", *p);
-				inc = openinclude((char *)name, path, sizeof path);
-				if (inc == NULL)
-					die("cannot open '%s' for .incbin", (char *)name);
-				if (fseek(inc, 0, SEEK_END) != 0 || (filelen = ftell(inc)) < 0)
-					die("cannot read '%s'", (char *)name);
-				if (skip < 0 || count < 0 || skip > filelen ||
-				    (count != 0 && skip + count > filelen))
-					die(".incbin skip %ld or count %ld invalid for '%s' (%ld bytes)",
-						skip, count, (char *)name, filelen);
-				if (count == 0)
-					count = filelen - skip;
-				if (count == 0) {
-					fclose(inc);
-					if (haslabel)
-						newdata(out, &n, maxstmts, STMT_LABEL, cursection, label);
-					p = "";
-				} else if (fseek(inc, skip, SEEK_SET) != 0 ||
-					   (buf = malloc((size_t)count)) == NULL) {
-					die("cannot read '%s'", (char *)name);
-				} else {
-					if ((long)fread(buf, 1, (size_t)count, inc) != count)
-						die("cannot read '%s'", (char *)name);
-					fclose(inc);
-					for (i = 0; i < count; i++) {
-						if (st == NULL || st->nbytes >= MaxDirectiveBytes)
-							st = newdata(out, &n, maxstmts, STMT_BYTES,
-								cursection, haslabel ? label : NULL);
-						haslabel = 0;
-						st->bytes[st->nbytes++] = buf[i];
-					}
-					free(buf);
-					p = "";
-				}
-			} else if (!strcmp(dir, ".relax")) {
-				/*
-				 * `.relax off`: the jumps that follow stay as written,
-				 * until `.relax on` - hand-written code whose layout
-				 * counts (a table of JPs), inside code whose jumps the
-				 * assembler may shorten (the compiler's, .RELAX).
-				 */
-				char onoff[8];
-
-				readtoken(&p, onoff, sizeof onoff);
-				if (!strcmp(onoff, "off"))
-					norelax = 1;
-				else if (!strcmp(onoff, "on"))
-					norelax = 0;
-				else
-					die(".relax needs 'on' or 'off'");
-				p = skipws(p);
-				if (*p)
-					die("unexpected '%c' after .relax", *p);
-			} else if (!strcmp(dir, ".db") || !strcmp(dir, ".defb") ||
-				   !strcmp(dir, ".dw") || !strcmp(dir, ".defw")) {
-				/*
-				 * The Zilog data directives: .db bytes and strings,
-				 * .dw little-endian words - a constant, or a symbol
-				 * plus a constant (a .word slot of its own).
-				 */
-				int words = dir[2] == 'w' || dir[4] == 'w';
-				Stmt *st = NULL;
-				Zexpr x;
-
-				for (;;) {
-					p = skipws(p);
-					if (!words && *p == '"') {
-						unsigned char s[MaxDirectiveBytes];
-						int k, len = readstring(&p, s, MaxDirectiveBytes);
-
-						for (k = 0; k < len; k++) {
-							if (st == NULL || st->kind != STMT_BYTES ||
-							    st->nbytes >= MaxDirectiveBytes)
-								st = newdata(out, &n, maxstmts, STMT_BYTES,
-									cursection, haslabel ? label : NULL);
-							haslabel = 0;
-							st->bytes[st->nbytes++] = s[k];
-						}
-					} else {
-						/* `.` is this item's address: a label left
-						 * here, as `.ds` does for its size */
-						char raw[1024], rew[1024], here[MaxIdent], *ep;
-						size_t span = exprspan(p);
-
-						if (span >= sizeof raw)
-							die("expression too long");
-						memcpy(raw, p, span);
-						raw[span] = '\0';
-						snprintf(here, sizeof here, "..here%d", g_anon);
-						if (rewritedots(rew, sizeof rew, raw, span, here)) {
-							Stmt *dot;
-
-							g_anon++;
-							dot = newdata(out, &n, maxstmts, STMT_LABEL,
-								cursection, here);
-							dot->labeladd = 0;
-							ep = rew;
-						} else
-							ep = raw;
-						zx_expr(&ep, &x);
-						if (*skipws(ep))
-							die("unexpected '%c' in expression", *skipws(ep));
-						p += span;
-						if (x.nsym[0]) {
-							st = newdata(out, &n, maxstmts, STMT_DIFF,
-								cursection, haslabel ? label : NULL);
-							strcpy(st->quadtarget, x.sym);
-							strcpy(st->quadsub, x.nsym);
-							st->quadaddend = x.v;
-							st->amount = words ? 2 : 1;
-							haslabel = 0;
-							goto next_item;
-						}
-						if (x.sym[0] && !words)
-							die("%s: '%s' is an address, not a byte", dir, x.sym);
-						if (x.sym[0]) {
-							st = newdata(out, &n, maxstmts, STMT_WORD,
-								cursection, haslabel ? label : NULL);
-							strcpy(st->quadtarget, x.sym);
-							st->quadaddend = x.v;
-						} else {
-							if (st == NULL || st->kind != STMT_BYTES ||
-							    st->nbytes + 2 > MaxDirectiveBytes)
-								st = newdata(out, &n, maxstmts, STMT_BYTES,
-									cursection, haslabel ? label : NULL);
-							st->bytes[st->nbytes++] = (unsigned char)x.v;
-							if (words)
-								st->bytes[st->nbytes++] = (unsigned char)(x.v >> 8);
-						}
-						haslabel = 0;
-					}
-				next_item:
-					p = skipws(p);
-					if (*p != ',')
-						break;
-					p++;
-				}
-				if (*p)
-					die("unexpected '%c' after %s list", *p, dir);
-			} else if (!strcmp(dir, ".ds") || !strcmp(dir, ".defs")) {
-				/* .ds N[, fill]: N bytes, zero or fill.  N may count from the place
-				 * itself - `.ds 0x78-(.-start)`, up to offset 0x78
-				 * from start - and is then worked out as the code
-				 * is laid out, a label left here standing for `.` */
-				Stmt *st;
-				Zexpr x;
-				char buf[1024], here[MaxIdent], *q;
-				size_t len = strlen(p), i, k = 0;
-				long fill = 0;
-				int depth = 0;
-
-				while (len > 0 && isspace((unsigned char)p[len - 1]))
-					len--;
-				/* `, fill`: the byte the space is filled with */
-				for (i = 0; i < len; i++) {
-					if (p[i] == '(')
-						depth++;
-					else if (p[i] == ')')
-						depth--;
-					else if (p[i] == ',' && depth == 0) {
-						char *f = p + i + 1;
-						Zexpr fx;
-
-						zx_expr(&f, &fx);
-						if (fx.sym[0] || fx.v < -128 || fx.v > 255 || *skipws(f))
-							die("%s fill must be a byte value", dir);
-						fill = fx.v;
-						len = i;
-						while (len > 0 && isspace((unsigned char)p[len - 1]))
-							len--;
-						break;
-					}
-				}
-				here[0] = '\0';
-				for (i = 0; i < len; i++) {
-					if (p[i] == '.' && (i == 0 || !isidchar((unsigned char)p[i - 1])) &&
-					    (i + 1 == len || !isidchar((unsigned char)p[i + 1]))) {
-						if (!here[0]) {
-							snprintf(here, sizeof here, "..here%d", g_anon++);
-							st = newdata(out, &n, maxstmts, STMT_LABEL, cursection, here);
-							st->labeladd = 0;
-						}
-						if (k + strlen(here) + 1 >= sizeof buf)
-							die("expression too long");
-						strcpy(buf + k, here);
-						k += strlen(here);
-						continue;
-					}
-					if (k + 2 >= sizeof buf)
-						die("expression too long");
-					buf[k++] = p[i];
-				}
-				buf[k] = '\0';
-				q = buf;
-				zx_or(&q, &x);
-				if (*skipws(q))
-					die("unexpected '%c' after %s size", *skipws(q), dir);
-				st = newdata(out, &n, maxstmts, STMT_SPACE, cursection,
-					haslabel ? label : NULL);
-				st->bytes[0] = (unsigned char)fill;
-				if (x.complex || x.nsym[0]) {
-					st->amount = 0;
-					strcpy(st->quadtarget, setdeferred(NULL, buf, k));
-				} else {
-					if (x.sym[0] || x.v < 0)
-						die("%s needs a non-negative constant size", dir);
-					st->amount = x.v;
-				}
-				p += strlen(p);
-			} else if (!strcmp(dir, ".org")) {
-				/* .org N[, fill]: offset N of this section */
-				Stmt *st;
-				Zexpr x, fill;
-
-				zx_expr(&p, &x);
-				if (x.sym[0] || x.v < 0)
-					die(".org needs a non-negative constant offset");
-				fill.v = 0;
-				p = skipws(p);
-				if (*p == ',') {
-					p = skipws(p + 1);
-					zx_expr(&p, &fill);
-					if (fill.sym[0] || fill.v < -128 || fill.v > 255)
-						die(".org fill must be a byte value");
-				}
-				st = newdata(out, &n, maxstmts, STMT_ORG, cursection,
-					haslabel ? label : NULL);
-				st->amount = x.v;
-				st->bytes[0] = (unsigned char)fill.v;
-				p = skipws(p);
-				if (*p)
-					die("unexpected '%c' after .org", *p);
-			} else {
-				die("unknown directive '%s'", dir);
-			}
-			continue;
-		}
-
-		{
-			char *q = p;
-			char name[MaxIdent];
-			Macro *m;
-
-			readtoken(&q, name, sizeof name);
-			if ((m = findmacro(name)) != NULL) {
-				/* a macro use: its label first, then its lines */
-				if (haslabel) {
-					if (n >= maxstmts)
-						die("too many statements (max %d)", maxstmts);
-					out[n].kind = STMT_LABEL;
-					out[n].labeladd = 0;
-					out[n].lineno = g_lineno;
-					out[n].section = cursection;
-					strcpy(out[n].label, label);
-					n++;
-				}
-				expandmacro(m, q);
-				continue;
-			}
-		}
-
-		{
-			Stmt *st;
-			char mnem[32];
-
-			if (n >= maxstmts)
-				die("too many statements (max %d)", maxstmts);
-			st = &out[n++];
-			st->kind = STMT_INSN;
-			st->lineno = g_lineno;
-			st->section = cursection;
-			st->label[0] = '\0';
-			if (haslabel)
-				strcpy(st->label, label);
-
-			readtoken(&p, mnem, sizeof mnem);
-			if (!mnem[0])
-				die("expected a mnemonic");
-			if (strlen(mnem) >= sizeof st->mnemonic)
-				die("mnemonic '%s' too long", mnem);
-			strcpy(st->mnemonic, mnem);
-
-			st->noperands = 0;
-			p = skipws(p);
-			/*
-			 * `rep movsb` / `lock cmpxchg ...` on one line (musl
-			 * memmove.s, att_cmpxchg.s uses a newline). Emit the
-			 * prefix as its own 0-operand insn, then parse the
-			 * rest of the line as the following instruction.
-			 */
-			if ((!strcmp(mnem, "rep") || !strcmp(mnem, "repe") ||
-			     !strcmp(mnem, "repz") || !strcmp(mnem, "repne") ||
-			     !strcmp(mnem, "repnz") || !strcmp(mnem, "lock")) && *p) {
-				st->att = 0;
-				/* prefix stmt already recorded; fall through to another insn */
-				if (n >= maxstmts)
-					die("too many statements (max %d)", maxstmts);
-				st = &out[n++];
-				st->kind = STMT_INSN;
-				st->lineno = g_lineno;
-				st->section = cursection;
-				st->label[0] = '\0';
-				readtoken(&p, mnem, sizeof mnem);
-				if (!mnem[0])
-					die("expected a mnemonic after prefix");
-				if (strlen(mnem) >= sizeof st->mnemonic)
-					die("mnemonic '%s' too long", mnem);
-				strcpy(st->mnemonic, mnem);
-				st->noperands = 0;
-				p = skipws(p);
-			}
-			st->norelax = norelax;
-			for (c = st->mnemonic; *c; c++)
-				*c = (char)tolower((unsigned char)*c);
-			st->att = *p && isattoperand(p);
-			/* `.` in an operand is the place of this instruction: it
-			 * stands for the label of the instruction, which gets one
-			 * when it has none */
-			if (!st->att) {
-				static char dotbuf[1024];
-				size_t i, k = 0, len = strlen(p);
-				int dots = 0;
-				char quote = 0;
-
-				for (i = 0; i < len; i++) {
-					if (quote) {
-						if (p[i] == quote)
-							quote = 0;
-					} else if (p[i] == '"' || p[i] == '\'') {
-						quote = p[i];
-					} else if (p[i] == '.' && (i == 0 || !isidchar((unsigned char)p[i - 1])) &&
-					    !isidchar((unsigned char)p[i + 1])) {
-						if (!st->label[0])
-							snprintf(st->label, sizeof st->label, "..here%d", g_anon++);
-						if (k + strlen(st->label) + 1 >= sizeof dotbuf)
-							die("operand too long");
-						strcpy(dotbuf + k, st->label);
-						k += strlen(st->label);
-						dots = 1;
-						continue;
-					}
-					if (k + 2 >= sizeof dotbuf)
-						die("operand too long");
-					dotbuf[k++] = p[i];
-				}
-				if (dots) {
-					dotbuf[k] = '\0';
-					p = dotbuf;
-				}
-			}
-			while (*p) {
-				if (st->noperands >= MaxOperands)
-					die("too many operands (max %d)", MaxOperands);
-				memset(&st->operands[st->noperands], 0, sizeof st->operands[0]);
-				if (st->att)
-					parseoperand_att(&p, &st->operands[st->noperands++]);
-				else
-					parseoperand(&p, &st->operands[st->noperands++]);
-				p = skipws(p);
-				if (*p == ',') {
-					p = skipws(p + 1);
-					continue;
-				}
-				if (*p)
-					die("unexpected '%c' after operand", *p);
-			}
-			if (st->att) {	/* AT&T is source,dest: the tables are dest,source */
-				int a, b;
-				Operand tmp;
-
-				for (a = 0, b = st->noperands - 1; a < b; a++, b--) {
-					tmp = st->operands[a];
-					st->operands[a] = st->operands[b];
-					st->operands[b] = tmp;
-				}
-			}
-		}
+		parseline(&src);
 	}
-
 	if (g_phase)
 		die(".phase without .dephase");
-	/* a relative jump to a label of .phase code aims at the place the
-	 * label is, not at the number it stands for */
-	{
-		int i, k;
-
-		for (i = 0; i < n; i++) {
-			Stmt *st = &out[i];
-
-			if (st->kind != STMT_INSN || (strncmp(st->mnemonic, "jr", 2) != 0 &&
-			    strncmp(st->mnemonic, "djnz", 4) != 0))
-				continue;
-			for (k = 0; k < st->noperands; k++) {
-				Operand *op = &st->operands[k];
-				char phys[MaxIdent];
-				int j;
-
-				if (op->kind != OP_LABEL || strcmp(op->sublabel, AS_ABSZERO) != 0 ||
-				    strlen(op->u.label) + sizeof PHASED >= sizeof phys)
-					continue;
-				strcpy(phys, PHASED);
-				strcat(phys, op->u.label);
-				for (j = 0; j < n; j++)
-					if (out[j].label[0] && !strcmp(out[j].label, phys))
-						break;
-				if (j == n)
-					continue;
-				strcpy(op->u.label, phys);
-				op->sublabel[0] = '\0';
-			}
-		}
-	}
-	return n;
+	phasejumps(&src);
+	return src.n;
 }

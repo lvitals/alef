@@ -1510,111 +1510,103 @@ wlopts(LdState *st, char *arg)
 	}
 }
 
-int
-main(int argc, char **argv)
-{
-	char cc[MaxPath], assembler[MaxPath], linker[MaxPath], runtime[MaxPath];
-	char libstd[MaxPath], runtimestatic[MaxPath], runtimedir[MaxPath];
+/* One run of the driver: what the command line asked for, then what it
+ * became.  main() fills it in stages, each a function below. */
+typedef struct Driver Driver;
+struct Driver {
+	/* the tools and libraries beside this executable, or as the environment says */
 	char executable[MaxPath], alefinc[MaxPath];
-	char *inputs[MaxArgs], *ccargs[MaxArgs], *linkargs[MaxArgs];
-	/* -Wa,: the options of every alef-as run */
-	char *asopts[MaxArgs];
-	int nasopts = 0;
-	/* -x: the language of each input (NULL: by its extension) */
-	const char *inlang[MaxArgs], *curlang = NULL;
-	int nlang = 0;
-	/*
-	 * Heap, not plain `char joined[MaxArgs][MaxPath]`/`temporary[...]`
-	 * (this function's own original shape) - 2MB EACH (512*4096), 4MB
-	 * combined, on top of this function's own several other locals -
-	 * a real, confirmed bug: valgrind's own synthetic main-thread stack
-	 * is smaller than a real `ulimit -s 8M`, so running this driver
-	 * under it (`make valgrind`, tools/testrun/run_native_tests.c's
-	 * wrapped-alefc path) overflowed straight through every one of
-	 * this function's OWN locals - memcheck flagged practically every
-	 * read/write in `main()` (and callees taking a pointer into it,
-	 * `selfpath()`/`toolpath()`) as an invalid stack access. Same root
-	 * cause, same fix `six_object()` (alef-cc/backend/amd64/object.c) already
-	 * needed for its own multi-hundred-KB locals - that function's own
-	 * note has the general story.
-	 *
-	 * `char **` (one MaxPath-byte row malloc'd per slot below), not a
-	 * single `char (*)[MaxPath]` block - alefc's own front end has no
-	 * declarator for "pointer to array" (`char (*joined)[MaxPath]`,
-	 * this function's own original shape here) - a real, confirmed
-	 * self-hosting gap (`make selfhost` compiling THIS file through
-	 * alefc itself, `Makefile.alef`), not a bug in the shape's own
-	 * logic. `sizeof joined[i]` below is spelled `MaxPath` explicitly
-	 * instead: with `char **`, `joined[i]` is a plain `char*`, so
-	 * `sizeof joined[i]` would silently go back to meaning the
-	 * POINTER's size (8), not the row's - exactly the mistake this
-	 * function's own ORIGINAL `(*)[MaxPath]` conversion (see git log)
-	 * was already once written to avoid; this rewrite has to preserve
-	 * that same care by hand instead of getting it from the type.
-	 */
-	char **joined = malloc(MaxArgs * sizeof *joined);
-	char **temporary = malloc(MaxArgs * sizeof *temporary);
-	char *extralibs[MaxArgs];
-	char *output = NULL;
-	TargetSpec ts = { getenv("ALEF_ARCH"), NULL, NULL, NULL };
-	const TargetProduct *product = NULL;
+	char cc[MaxPath], assembler[MaxPath], linker[MaxPath];
+	char runtime[MaxPath], runtimestatic[MaxPath], runtimedir[MaxPath];
+	char libstd[MaxPath], ubsanlib[MaxPath];
+
+	/* arguments made here: MaxArgs rows of MaxPath bytes, njoined used.
+	 * On the heap one by one: `char (*)[MaxPath]` is beyond alefc's own
+	 * front end, which compiles this file (make selfhost) */
+	char **joined;
+	int njoined;
+
+	/* inputs, and the language -x gives each (NULL: by its extension) */
+	char *inputs[MaxArgs];
+	const char *inlang[MaxArgs], *curlang;
+	int ninputs, nlang;
+	char *output;
+
+	/* what to do with them */
+	int native, compileonly, asmonly, preprocessonly, syntaxonly, dumpmachine;
+	int depmode, depP;
+	char *depfile, *deptarget;
+
+	/* the target */
+	TargetSpec ts;
+	const TargetProduct *product;
 	const Target *target;
 	const BackendInfo *backend;
-	int ninputs = 0, nccargs = 0, njoined = 0, nlinkargs = 0, ntemporary = 0;
-	int nextralibs = 0;
-	int hostarch, native = 0, compileonly = 0, staticlink = 0, stripsyms = 0, i, failed = 0;
-	int debuglink = 0;	/* -g given: a raw image gets the ELF of a debugger */
-	int freestanding = 0, nostdlib = 0, nostartfiles = 0, staticlibc = 0, dumpmachine = 0;
-	int speed = 0;
-	/* Code model (-fpic/-fPIC/-fpie/-fPIE: 0 none, 1 small, 2 large)
-	 * and requested link output (-pie 1, -static-pie 2, -no-pie -1). */
-	int picflag = 0, pieflag = 0, linkpie = 0;
-	/* no -f[no-]pic/-f[no-]pie given; hosted amd64 Linux: PIE by default */
-	int picexplicit = 0, defaultpie = 0;
+	int hostarch;
+	char *boardname;
+	char marcharg[MaxPath + 8], mcpuarg[MaxPath + 8], mabiarg[MaxPath + 8];
+
+	/* the code */
+	int freestanding, speed;
+	/* code model (-fpic/-fPIC/-fpie/-fPIE: 0 none, 1 small, 2 large);
+	 * picexplicit: one was given, or its -fno- */
+	int picflag, pieflag, picexplicit;
 	/* -fsanitize= checks, and those that continue after a report */
-	unsigned sanitize = 0, sanitizerecover = SanitizeUndefined, checks;
-	char ubsanlib[MaxPath];
-	char *entrysym = NULL;
-	char *format = NULL, *org = NULL, *stack = NULL, *script = NULL, *limit = NULL;
-	char *boardname = NULL;
-	BoardSpec board;
-	char scriptbuf[MaxPath];
-	int a;
-	int do_print_targets = 0;
-	const char *print_info_name = NULL;
-	char *tempsrc[MaxArgs];
-	char *libdirs[MaxArgs];
-	int nlibdirs = 0;
-	int preprocessonly = 0, syntaxonly = 0, asmonly = 0, depmode = 0, depP = 0;
-	char *depfile = NULL, *deptarget = NULL;
+	unsigned sanitize, sanitizerecover;
+	int debuglink;		/* -g given: a raw image gets the ELF of a debugger */
+
+	/* the link */
 	LdState ld;
+	int linkpie;		/* -pie 1, -static-pie 2, -no-pie -1 */
+	int defaultpie;		/* hosted amd64 Linux: PIE unless told otherwise */
+	int staticlink, staticlibc, stripsyms, nostdlib, nostartfiles;
+	char *entrysym, *format, *org, *stack, *script, *limit;
+	char scriptbuf[MaxPath];
+	char *libdirs[MaxArgs];
+	int nlibdirs;
+	char *extralibs[MaxArgs];	/* shared libraries */
+	int nextralibs;
+	char crt1path[MaxPath], libcpath[MaxPath], posixpath[MaxPath];
+	int have_crt, have_libc, have_posix;
 
-	memset(&ld, 0, sizeof ld);
-	argv = expandflags(&argc, argv);
-	selfpath(executable, sizeof executable, argv[0]);
-	if(strlen(ALEF_INCLUDEDIR) + 1 > sizeof alefinc) usage();
-	strcpy(alefinc, ALEF_INCLUDEDIR);
-	if(getenv("ALEFINC") && *getenv("ALEFINC")){
-		if(strlen(getenv("ALEFINC")) + 1 > sizeof alefinc) usage();
-		strcpy(alefinc, getenv("ALEFINC"));
-	}
-	load_manifest(executable, alefinc);
+	/* objects made here: removed at the end unless moved to their place */
+	char **temporary;
+	char *tempsrc[MaxArgs];	/* the source of each */
+	int ntemporary;
 
+	/* argument lists */
+	char *ccargs[MaxArgs];		/* every alef-cc run */
+	char *asopts[MaxArgs];		/* -Wa,: every alef-as run */
+	char *linkargs[MaxArgs];	/* objects and archives, in order */
+	char *ldargs[MaxArgs];		/* the alef-ld run */
+	int nccargs, nasopts, nlinkargs, nld;
+	int failed;
+};
+
+/* The questions answered without any input: 1 when one was, with the exit
+ * status in *rc. */
+static int
+answer(Driver *d, int argc, char **argv, int *rc)
+{
+	int a, do_print_targets = 0;
+	const char *print_info_name = NULL;
+
+	*rc = 0;
 	for(a = 1; a < argc; a++) {
 		if(!strcmp(argv[a], "--help")) {
 			help(stdout);
-			return 0;
+			return 1;
 		}
 		if(!strcmp(argv[a], "--version")) {
 			printf("alefc (Alef native toolchain)\n");
-			return 0;
+			return 1;
 		}
 		if(!strcmp(argv[a], "-dumpversion")) {
 			printf("0\n");
-			return 0;
+			return 1;
 		}
 		if(!strcmp(argv[a], "-dumpmachine"))
-			dumpmachine = 1;	/* answered once the target is resolved */
+			d->dumpmachine = 1;	/* answered once the target is resolved */
 	}
 
 	/*
@@ -1629,7 +1621,8 @@ main(int argc, char **argv)
 				fprintf(stderr, "alefc: --print-target-info needs a target name\n");
 				fprintf(stderr, "available targets:\n");
 				list_targets(stderr);
-				return 2;
+				*rc = 2;
+				return 1;
 			}
 			print_info_name = argv[a + 1];
 		}else if(!strncmp(argv[a], "--print-target-info=", 20)) {
@@ -1637,601 +1630,825 @@ main(int argc, char **argv)
 				fprintf(stderr, "alefc: --print-target-info= needs a target name\n");
 				fprintf(stderr, "available targets:\n");
 				list_targets(stderr);
-				return 2;
+				*rc = 2;
+				return 1;
 			}
 			print_info_name = argv[a] + 20;
 		}
 	}
 	if(do_print_targets) {
 		print_targets();
-		return 0;
+		return 1;
 	}
 	for(a = 1; a < argc; a++)
-		if(!strcmp(argv[a], "--print-prefix"))
-			return print_prefix(executable);
-	if(print_info_name)
-		return print_target_info(print_info_name);
-
-	for(i = 0; i < MaxArgs; i++) {
-		joined[i] = malloc(MaxPath);
-		temporary[i] = malloc(MaxPath);
+		if(!strcmp(argv[a], "--print-prefix")) {
+			*rc = print_prefix(d->executable);
+			return 1;
+		}
+	if(print_info_name) {
+		*rc = print_target_info(print_info_name);
+		return 1;
 	}
+	return 0;
+}
 
-	toolpath(cc, sizeof cc, executable,
-		bootstrap_name(argv[0]) ? "alef-cc-bootstrap" : "alef-cc");
-	toolpath(assembler, sizeof assembler, executable, "alef-as");
-	toolpath(linker, sizeof linker, executable, "alef-ld");
-	toolpath(runtime, sizeof runtime, executable, "libalefrt.so");
-	toolpath(runtimestatic, sizeof runtimestatic, executable, "libalefrt6.a");
-	toolpath(libstd, sizeof libstd, executable, "libalefstd6.a");
-	strcpy(runtimedir, runtime);
-	if(strrchr(runtimedir, '/'))
-		*strrchr(runtimedir, '/') = 0;
+/* Where the tools, runtimes and headers are. */
+static void
+findtools(Driver *d, const char *argv0)
+{
+	toolpath(d->cc, sizeof d->cc, d->executable,
+		bootstrap_name(argv0) ? "alef-cc-bootstrap" : "alef-cc");
+	toolpath(d->assembler, sizeof d->assembler, d->executable, "alef-as");
+	toolpath(d->linker, sizeof d->linker, d->executable, "alef-ld");
+	toolpath(d->runtime, sizeof d->runtime, d->executable, "libalefrt.so");
+	toolpath(d->runtimestatic, sizeof d->runtimestatic, d->executable, "libalefrt6.a");
+	toolpath(d->libstd, sizeof d->libstd, d->executable, "libalefstd6.a");
+	strcpy(d->runtimedir, d->runtime);
+	if(strrchr(d->runtimedir, '/'))
+		*strrchr(d->runtimedir, '/') = 0;
 	else
-		strcpy(runtimedir, ".");
-	if(getenv("ALEF_CC")) strcpy(cc, getenv("ALEF_CC"));
-	if(getenv("ALEF_AS")) strcpy(assembler, getenv("ALEF_AS"));
-	if(getenv("ALEF_LD")) strcpy(linker, getenv("ALEF_LD"));
-	if(getenv("ALEF_LIBSTD")) strcpy(libstd, getenv("ALEF_LIBSTD"));
+		strcpy(d->runtimedir, ".");
+	if(getenv("ALEF_CC")) strcpy(d->cc, getenv("ALEF_CC"));
+	if(getenv("ALEF_AS")) strcpy(d->assembler, getenv("ALEF_AS"));
+	if(getenv("ALEF_LD")) strcpy(d->linker, getenv("ALEF_LD"));
+	if(getenv("ALEF_LIBSTD")) strcpy(d->libstd, getenv("ALEF_LIBSTD"));
 	if(!getenv("ALEFINC") || !*getenv("ALEFINC")) {
-		if(strlen(alefinc) + 3 > MaxPath) usage();
-		strcpy(joined[njoined], "-I");
-		strcat(joined[njoined], alefinc);
-		ccargs[nccargs++] = joined[njoined++];
+		if(strlen(d->alefinc) + 3 > MaxPath) usage();
+		strcpy(d->joined[d->njoined], "-I");
+		strcat(d->joined[d->njoined], d->alefinc);
+		d->ccargs[d->nccargs++] = d->joined[d->njoined++];
 		/* alef-cc derives include/hostshim from it (host glibc headers) */
-		setenv("ALEFINC", alefinc, 1);
+		setenv("ALEFINC", d->alefinc, 1);
 	}
 	/* The build configuration may select any real libc header tree. */
 	if(getenv("ALEF_SYSINC") && *getenv("ALEF_SYSINC")) {
-		snprintf(joined[njoined], MaxPath, "-I%s", getenv("ALEF_SYSINC"));
-		ccargs[nccargs++] = joined[njoined++];
+		snprintf(d->joined[d->njoined], MaxPath, "-I%s", getenv("ALEF_SYSINC"));
+		d->ccargs[d->nccargs++] = d->joined[d->njoined++];
 	}
-	for(i = 1; i < argc; i++) {
-		if(!strcmp(argv[i], "-6")) {
-			native = 1; ccargs[nccargs++] = argv[i];
-		}else if(!strcmp(argv[i], "-c")) {
-			compileonly = 1;
-		}else if(!strcmp(argv[i], "-S")) {
-			asmonly = 1;
-		}else if(!strcmp(argv[i], "-static")) {
-			staticlink = 1;
-		}else if(!strcmp(argv[i], "-s")) {
-			/* -s: strip static symbols at link time - alef-ld's own
-			 * flag (link.c's own note on why), not alef-cc's: unlike
-			 * -g/-g0 (a per-compile decision affecting what a .o
-			 * itself carries), whether the FINAL binary keeps
-			 * .symtab/.strtab is a link-time-only decision, so this
-			 * is forwarded to ldargs below instead of ccargs. */
-			stripsyms = 1;
-		}else if(!strcmp(argv[i], "-e")) {
-			if(++i == argc) usage();
-			entrysym = argv[i];
-		}else if(!strcmp(argv[i], "-fstaticlibc")) {
-			staticlibc = 1;
-		}else if(!strcmp(argv[i], "-ffreestanding")) {
-			freestanding = 1;
-		}else if(!strcmp(argv[i], "-fpic") || !strcmp(argv[i], "-fPIC")) {
-			/* the four -fpic/-fPIC/-fpie/-fPIE cancel each
-			 * other, last one wins */
-			picflag = argv[i][2] == 'p' ? 1 : 2;
-			pieflag = 0;
-			picexplicit = 1;
-		}else if(!strcmp(argv[i], "-fpie") || !strcmp(argv[i], "-fPIE")) {
-			pieflag = argv[i][2] == 'p' ? 1 : 2;
-			picflag = 0;
-			picexplicit = 1;
-		}else if(!strcmp(argv[i], "-fno-pic") || !strcmp(argv[i], "-fno-PIC")) {
-			picflag = 0;
-			picexplicit = 1;
-		}else if(!strcmp(argv[i], "-fno-pie") || !strcmp(argv[i], "-fno-PIE")) {
-			pieflag = 0;
-			picexplicit = 1;
-		}else if(!strncmp(argv[i], "-fvisibility=", 13)) {
-			char *v = argv[i] + 13;
+}
 
-			if(strcmp(v, "default") && strcmp(v, "hidden") &&
-			   strcmp(v, "protected") && strcmp(v, "internal")) {
-				fprintf(stderr, "alefc: unrecognized visibility value '%s'\n", v);
-				exit(2);
-			}
-			snprintf(joined[njoined], MaxPath, "visibility=%s", v);
-			ccargs[nccargs++] = "-f";
-			ccargs[nccargs++] = joined[njoined++];
-		}else if(!strcmp(argv[i], "-pie")) {
-			linkpie = 1;
-		}else if(!strcmp(argv[i], "-static-pie")) {
-			linkpie = 2;
-		}else if(!strcmp(argv[i], "-no-pie")) {
-			linkpie = -1;
-		}else if(!strcmp(argv[i], "-nostartfiles")) {
-			nostartfiles = 1;
-		}else if(!strcmp(argv[i], "-nostdlib")) {
-			nostdlib = 1;
-		}else if(!strncmp(argv[i], "-mstack=", 8)) {
-			stack = argv[i] + 8;
-		}else if(!strncmp(argv[i], "--org=", 6)) {
-			org = argv[i] + 6;
-		}else if(!strncmp(argv[i], "--limit=", 8)) {
-			limit = argv[i] + 8;
-		}else if(!strncmp(argv[i], "--script=", 9)) {
-			script = argv[i] + 9;
-		}else if(!strcmp(argv[i], "-T")) {
-			if(++i == argc) usage();
-			script = argv[i];
-		}else if(!strncmp(argv[i], "--board=", 8)) {
-			boardname = argv[i] + 8;
-		}else if(!strncmp(argv[i], "--format=", 9)) {
-			format = argv[i] + 9;
-		}else if(!strcmp(argv[i], "-o")) {
-			if(++i == argc) usage();
-			output = argv[i];
-		}else if(!strncmp(argv[i], "-march=", 7)) {
-			if(known_march(argv[i] + 7))	/* else: gcc tuning (native, ...) */
-				ts.march = argv[i] + 7;
-		}else if(!strncmp(argv[i], "-mcpu=", 6)) {
-			ts.mcpu = argv[i] + 6;	/* checked once the target is known */
-			if(findproduct(argv[i] + 6)) {
-				/* a product is not a CPU: ignoring it used to
-				 * silently build for the host instead */
-				fprintf(stderr, "alefc: '%s' is a target, not a CPU; "
-					"use --target=%s\n", argv[i] + 6, argv[i] + 6);
-				exit(2);
-			}
-		}else if(!strncmp(argv[i], "-mabi=", 6)) {
-			if(!strcmp(argv[i] + 6, "bare"))
-				ts.mabi = argv[i] + 6;
-		}else if(!strncmp(argv[i], "--target=", 9)) {
-			/* Product name (z80-bare, z80-cpm, …) first; else LLVM/GCC triple. */
-			char *targ = argv[i] + 9;
-			char saved[256];
+/* Options of the code made: 1 when arg is one. */
+static int
+codeoption(Driver *d, char *arg)
+{
+	unsigned checks;
 
-			if(strlen(targ) >= sizeof saved) {
-				unknown_target(targ);
-				exit(2);
-			}
-			strcpy(saved, targ);
-			product = findproduct(targ);
-			if(product) {
-				if(!target_available(targ)) {
-					unknown_target(saved);
-					exit(2);
-				}
-				ts.march = product->target->arch->name;
-				ts.os = product->target->platform->name;
-				ts.mabi = NULL;
-			}else if(!parsetriple(targ, &ts)) {
+	if(!strcmp(arg, "-ffreestanding")) {
+		d->freestanding = 1;
+	}else if(!strcmp(arg, "-fpic") || !strcmp(arg, "-fPIC")) {
+		/* the four -fpic/-fPIC/-fpie/-fPIE cancel each
+		 * other, last one wins */
+		d->picflag = arg[2] == 'p' ? 1 : 2;
+		d->pieflag = 0;
+		d->picexplicit = 1;
+	}else if(!strcmp(arg, "-fpie") || !strcmp(arg, "-fPIE")) {
+		d->pieflag = arg[2] == 'p' ? 1 : 2;
+		d->picflag = 0;
+		d->picexplicit = 1;
+	}else if(!strcmp(arg, "-fno-pic") || !strcmp(arg, "-fno-PIC")) {
+		d->picflag = 0;
+		d->picexplicit = 1;
+	}else if(!strcmp(arg, "-fno-pie") || !strcmp(arg, "-fno-PIE")) {
+		d->pieflag = 0;
+		d->picexplicit = 1;
+	}else if(!strncmp(arg, "-fvisibility=", 13)) {
+		char *v = arg + 13;
+
+		if(strcmp(v, "default") && strcmp(v, "hidden") &&
+		   strcmp(v, "protected") && strcmp(v, "internal")) {
+			fprintf(stderr, "alefc: unrecognized visibility value '%s'\n", v);
+			exit(2);
+		}
+		snprintf(d->joined[d->njoined], MaxPath, "visibility=%s", v);
+		d->ccargs[d->nccargs++] = "-f";
+		d->ccargs[d->nccargs++] = d->joined[d->njoined++];
+	}else if(startswith(arg, "-fsanitize=")) {
+		if(!sanitizelist(arg, arg + 11, 1, &checks))
+			exit(2);
+		d->sanitize |= checks;
+	}else if(startswith(arg, "-fno-sanitize=")) {
+		sanitizelist(arg, arg + 14, 0, &checks);
+		d->sanitize &= ~checks;
+	}else if(!strcmp(arg, "-fsanitize-recover")) {
+		d->sanitizerecover = SanitizeUndefined;
+	}else if(startswith(arg, "-fsanitize-recover=")) {
+		sanitizelist(arg, arg + 19, 0, &checks);
+		d->sanitizerecover |= checks;
+	}else if(!strcmp(arg, "-fno-sanitize-recover")) {
+		d->sanitizerecover = 0;
+	}else if(startswith(arg, "-fno-sanitize-recover=")) {
+		sanitizelist(arg, arg + 22, 0, &checks);
+		d->sanitizerecover &= ~checks;
+	}else if(!strcmp(arg, "-fsanitize-minimal-runtime") ||
+	          startswith(arg, "-fno-sanitize-trap")) {
+		/* the runtime is always the small one; traps are not used */
+	}else if(!strcmp(arg, "-m32") ||
+	          startswith(arg, "-fsanitize")) {
+		fprintf(stderr, "alefc: %s is not supported by this toolchain\n", arg);
+		exit(2);
+	}else if(startswith(arg, "-g") && arg[2] != '-') {
+		d->ccargs[d->nccargs++] = strcmp(arg, "-g0") ? "-g" : "-g0";
+		d->debuglink = strcmp(arg, "-g0") != 0;
+	}else if(!strcmp(arg, "-O1") || !strcmp(arg, "-O2") || !strcmp(arg, "-O3") ||
+	         !strcmp(arg, "-O") || !strcmp(arg, "-Ofast")) {
+		d->speed = 1;	/* speed over size; -Os, -Oz, -O0: size */
+	}else if(!strcmp(arg, "-Os") || !strcmp(arg, "-Oz") || !strcmp(arg, "-O0")) {
+		d->speed = 0;
+	}else
+		return 0;
+	return 1;
+}
+
+/* Which target: 1 when arg is one. */
+static int
+targetoption(Driver *d, char *arg)
+{
+	if(!strncmp(arg, "--board=", 8)) {
+		d->boardname = arg + 8;
+	}else if(!strncmp(arg, "-march=", 7)) {
+		if(known_march(arg + 7))	/* else: gcc tuning (native, ...) */
+			d->ts.march = arg + 7;
+	}else if(!strncmp(arg, "-mcpu=", 6)) {
+		d->ts.mcpu = arg + 6;	/* checked once the target is known */
+		if(findproduct(arg + 6)) {
+			/* a product is not a CPU: ignoring it used to
+			 * silently build for the host instead */
+			fprintf(stderr, "alefc: '%s' is a target, not a CPU; "
+				"use --target=%s\n", arg + 6, arg + 6);
+			exit(2);
+		}
+	}else if(!strncmp(arg, "-mabi=", 6)) {
+		if(!strcmp(arg + 6, "bare"))
+			d->ts.mabi = arg + 6;
+	}else if(!strncmp(arg, "--target=", 9)) {
+		/* Product name (z80-bare, z80-cpm, …) first; else LLVM/GCC triple. */
+		char *targ = arg + 9;
+		char saved[256];
+
+		if(strlen(targ) >= sizeof saved) {
+			unknown_target(targ);
+			exit(2);
+		}
+		strcpy(saved, targ);
+		d->product = findproduct(targ);
+		if(d->product) {
+			if(!target_available(targ)) {
 				unknown_target(saved);
 				exit(2);
-			}else{
-				normalize_march(&ts);
-				product = infer_product(&ts);
-				if(product && !target_available(product->name)) {
-					unknown_target(product->name);
-					exit(2);
-				}
 			}
-		}else if(!strcmp(argv[i], "-I") || !strcmp(argv[i], "-D") ||
-		          !strcmp(argv[i], "-U") || !strcmp(argv[i], "-d")) {
-			if(i + 1 == argc) usage();
-			snprintf(joined[njoined], MaxPath, "%s%s", argv[i], argv[i+1]);
-			ccargs[nccargs++] = joined[njoined++];
-			i++;
-		}else if(!strcmp(argv[i], "-E")) {
-			preprocessonly = 1;
-			ccargs[nccargs++] = argv[i];
-		}else if(!strcmp(argv[i], "-fsyntax-only")) {
-			syntaxonly = 1;
-		}else if(!strcmp(argv[i], "-shared")) {
-			ld.shared = 1;
-		}else if(!strcmp(argv[i], "-rdynamic")) {
-			ld.exportdynamic = 1;
-		}else if(startswith(argv[i], "-fsanitize=")) {
-			if(!sanitizelist(argv[i], argv[i] + 11, 1, &checks))
+			d->ts.march = d->product->target->arch->name;
+			d->ts.os = d->product->target->platform->name;
+			d->ts.mabi = NULL;
+		}else if(!parsetriple(targ, &d->ts)) {
+			unknown_target(saved);
+			exit(2);
+		}else{
+			normalize_march(&d->ts);
+			d->product = infer_product(&d->ts);
+			if(d->product && !target_available(d->product->name)) {
+				unknown_target(d->product->name);
 				exit(2);
-			sanitize |= checks;
-		}else if(startswith(argv[i], "-fno-sanitize=")) {
-			sanitizelist(argv[i], argv[i] + 14, 0, &checks);
-			sanitize &= ~checks;
-		}else if(!strcmp(argv[i], "-fsanitize-recover")) {
-			sanitizerecover = SanitizeUndefined;
-		}else if(startswith(argv[i], "-fsanitize-recover=")) {
-			sanitizelist(argv[i], argv[i] + 19, 0, &checks);
-			sanitizerecover |= checks;
-		}else if(!strcmp(argv[i], "-fno-sanitize-recover")) {
-			sanitizerecover = 0;
-		}else if(startswith(argv[i], "-fno-sanitize-recover=")) {
-			sanitizelist(argv[i], argv[i] + 22, 0, &checks);
-			sanitizerecover &= ~checks;
-		}else if(!strcmp(argv[i], "-fsanitize-minimal-runtime") ||
-		          startswith(argv[i], "-fno-sanitize-trap")) {
-			/* the runtime is always the small one; traps are not used */
-		}else if(!strcmp(argv[i], "-m32") ||
-		          startswith(argv[i], "-fsanitize")) {
-			fprintf(stderr, "alefc: %s is not supported by this toolchain\n", argv[i]);
-			exit(2);
-		}else if(!strcmp(argv[i], "-M") || !strcmp(argv[i], "-MM")) {
-			fprintf(stderr, "alefc: %s is not supported; use -MD/-MMD\n", argv[i]);
-			exit(2);
-		}else if(!strcmp(argv[i], "-MD") || !strcmp(argv[i], "-MMD")) {
-			depmode = argv[i][2] == 'M' ? 2 : 1;
-		}else if(!strcmp(argv[i], "-MP")) {
-			depP = 1;
-		}else if(!strcmp(argv[i], "-MG")) {
-			/* missing headers as generated files: cpp default is fine */
-		}else if(!strcmp(argv[i], "-MF")) {
-			if(++i == argc) usage();
-			depfile = argv[i];
-		}else if(!strcmp(argv[i], "-MT") || !strcmp(argv[i], "-MQ")) {
-			if(++i == argc) usage();
-			deptarget = argv[i];
-		}else if(!strcmp(argv[i], "-include") || !strcmp(argv[i], "-idirafter")) {
-			if(i + 1 == argc) usage();
-			ccargs[nccargs++] = argv[i];
-			ccargs[nccargs++] = argv[i + 1];
-			i++;
-		}else if(!strcmp(argv[i], "-isystem") || !strcmp(argv[i], "-iquote")) {
-			if(i + 1 == argc) usage();
-			snprintf(joined[njoined], MaxPath, "-I%s", argv[i + 1]);
-			ccargs[nccargs++] = joined[njoined++];
-			i++;
-		}else if(!strcmp(argv[i], "-nostdinc")) {
-			setenv("ALEF_NOSTDINC", "1", 1);
-		}else if(startswith(argv[i], "-Wl,")) {
-			wlopts(&ld, argv[i] + 4);
-		}else if(startswith(argv[i], "-Wa,")) {
-			/* options of the assembler, as GCC: `-Wa,-Idir`, `-Wa,-I,dir` */
-			char *o = joined[njoined++], *c;
+			}
+		}
+	}else
+		return 0;
+	return 1;
+}
 
-			snprintf(o, MaxPath, "%s", argv[i] + 4);
-			for(c = strtok(o, ","); c != NULL && nasopts < MaxArgs; c = strtok(NULL, ","))
-				asopts[nasopts++] = c;
-		}else if(!strcmp(argv[i], "-Xlinker")) {
-			if(++i == argc) usage();
-			ldopt(&ld, argv[i]);
-		}else if(startswith(argv[i], "-L")) {
-			if(argv[i][2])
-				libdirs[nlibdirs++] = argv[i] + 2;
-			else{
-				if(++i == argc) usage();
-				libdirs[nlibdirs++] = argv[i];
-			}
-		}else if(startswith(argv[i], "-l")) {
-			/* resolved at link time, once every -L is known */
-			if(argv[i][2])
-				inputs[ninputs++] = argv[i];
-			else{
-				if(++i == argc) usage();
-				snprintf(joined[njoined], MaxPath, "-l%s", argv[i]);
-				inputs[ninputs++] = joined[njoined++];
-			}
-		}else if(!strcmp(argv[i], "-x")) {
-			/* the language of the inputs that follow, as GCC: c,
-			 * assembler, assembler-with-cpp; none: by extension */
-			if(++i == argc) usage();
-			while(nlang < ninputs)
-				inlang[nlang++] = curlang;
-			if(!strcmp(argv[i], "none"))
-				curlang = NULL;
-			else if(!strcmp(argv[i], "c") || !strcmp(argv[i], "assembler") ||
-			        !strcmp(argv[i], "assembler-with-cpp"))
-				curlang = argv[i];
-			else {
-				fprintf(stderr, "alefc: language %s not recognized\n", argv[i]);
-				exit(2);
-			}
-		}else if(!strcmp(argv[i], "-")) {
-			fprintf(stderr, "alefc: reading the source from stdin is not supported\n");
-			exit(2);
-		}else if(startswith(argv[i], "-g") && argv[i][2] != '-') {
-			ccargs[nccargs++] = strcmp(argv[i], "-g0") ? "-g" : "-g0";
-			debuglink = strcmp(argv[i], "-g0") != 0;
-		}else if(!strcmp(argv[i], "-O1") || !strcmp(argv[i], "-O2") || !strcmp(argv[i], "-O3") ||
-		         !strcmp(argv[i], "-O") || !strcmp(argv[i], "-Ofast")) {
-			speed = 1;	/* speed over size; -Os, -Oz, -O0: size */
-		}else if(!strcmp(argv[i], "-Os") || !strcmp(argv[i], "-Oz") || !strcmp(argv[i], "-O0")) {
-			speed = 0;
-		}else if((argv[i][0] == '-' && (argv[i][1] == 'O' || argv[i][1] == 'W' ||
-		          argv[i][1] == 'f' || argv[i][1] == 'm')) ||
-		          startswith(argv[i], "-pedantic") ||
-		          !strcmp(argv[i], "-pipe") || !strcmp(argv[i], "-pthread") ||
-		          !strcmp(argv[i], "-save-temps") || !strcmp(argv[i], "-Bstatic") ||
-		          !strcmp(argv[i], "-Bdynamic") || !strcmp(argv[i], "-static-libgcc") ||
-		          !strcmp(argv[i], "-nodefaultlibs")) {
-			/* host-compiler tuning / annotation: nothing to do here */
-		}else if(argv[i][0] == '-' && missingdash(argv[i])) {
-			fprintf(stderr, "alefc: error: unrecognized command-line option '%s'; "
-				"did you mean '-%s'?\n", argv[i], argv[i]);
-			exit(2);
-		}else if(argv[i][0] == '-') {
-			ccargs[nccargs++] = argv[i];
-		}else {
-			inputs[ninputs++] = argv[i];
+/* Options of the link, libraries among the inputs: 1 when argv[*ip] is one. */
+static int
+linkoption(Driver *d, int argc, char **argv, int *ip)
+{
+	char *arg = argv[*ip];
+
+	if(!strcmp(arg, "-static")) {
+		d->staticlink = 1;
+	}else if(!strcmp(arg, "-s")) {
+		/* -s: strip static symbols at link time - alef-ld's own
+		 * flag (link.c's own note on why), not alef-cc's: unlike
+		 * -g/-g0 (a per-compile decision affecting what a .o
+		 * itself carries), whether the FINAL binary keeps
+		 * .symtab/.strtab is a link-time-only decision, so this
+		 * is forwarded to ldargs below instead of ccargs. */
+		d->stripsyms = 1;
+	}else if(!strcmp(arg, "-e")) {
+		if(++*ip == argc) usage();
+		d->entrysym = argv[*ip];
+	}else if(!strcmp(arg, "-fstaticlibc")) {
+		d->staticlibc = 1;
+	}else if(!strcmp(arg, "-pie")) {
+		d->linkpie = 1;
+	}else if(!strcmp(arg, "-static-pie")) {
+		d->linkpie = 2;
+	}else if(!strcmp(arg, "-no-pie")) {
+		d->linkpie = -1;
+	}else if(!strcmp(arg, "-nostartfiles")) {
+		d->nostartfiles = 1;
+	}else if(!strcmp(arg, "-nostdlib")) {
+		d->nostdlib = 1;
+	}else if(!strncmp(arg, "-mstack=", 8)) {
+		d->stack = arg + 8;
+	}else if(!strncmp(arg, "--org=", 6)) {
+		d->org = arg + 6;
+	}else if(!strncmp(arg, "--limit=", 8)) {
+		d->limit = arg + 8;
+	}else if(!strncmp(arg, "--script=", 9)) {
+		d->script = arg + 9;
+	}else if(!strcmp(arg, "-T")) {
+		if(++*ip == argc) usage();
+		d->script = argv[*ip];
+	}else if(!strncmp(arg, "--format=", 9)) {
+		d->format = arg + 9;
+	}else if(!strcmp(arg, "-shared")) {
+		d->ld.shared = 1;
+	}else if(!strcmp(arg, "-rdynamic")) {
+		d->ld.exportdynamic = 1;
+	}else if(startswith(arg, "-Wl,")) {
+		wlopts(&d->ld, arg + 4);
+	}else if(!strcmp(arg, "-Xlinker")) {
+		if(++*ip == argc) usage();
+		ldopt(&d->ld, argv[*ip]);
+	}else if(startswith(arg, "-L")) {
+		if(arg[2])
+			d->libdirs[d->nlibdirs++] = arg + 2;
+		else{
+			if(++*ip == argc) usage();
+			d->libdirs[d->nlibdirs++] = argv[*ip];
 		}
-		if(ninputs >= MaxArgs || nccargs >= MaxArgs - 2) usage();
-		while(nlang < ninputs)
-			inlang[nlang++] = curlang;
-	}
-	while(nlang < ninputs)
-		inlang[nlang++] = curlang;
-	if(ld.strip) stripsyms = 1;
-	if(ld.staticlink) staticlink = 1;
-	if(ld.pie) linkpie = ld.pie;
-	if(linkpie == 2) staticlink = 1;	/* -static-pie is a static link */
-	if(ld.entry && !entrysym) entrysym = ld.entry;
-	if(ld.script && !script) script = ld.script;
-	if(ninputs == 0 && !dumpmachine) {
-		fprintf(stderr, "alefc: fatal error: no input files\n"
-			"compilation terminated.\n");
-		exit(1);
-	}
-	/* Board selects product target + optional layout; does not add a
-	 * backend. Explicit --target=/--script= on the command line win. */
-	if(boardname) {
-		if(!loadboard(&board, boardname, alefinc, executable))
+	}else if(startswith(arg, "-l")) {
+		/* resolved at link time, once every -L is known */
+		if(arg[2])
+			d->inputs[d->ninputs++] = arg;
+		else{
+			if(++*ip == argc) usage();
+			snprintf(d->joined[d->njoined], MaxPath, "-l%s", argv[*ip]);
+			d->inputs[d->ninputs++] = d->joined[d->njoined++];
+		}
+	}else
+		return 0;
+	return 1;
+}
+
+/* -M...: the dependency file. */
+static int
+depoption(Driver *d, int argc, char **argv, int *ip)
+{
+	char *arg = argv[*ip];
+
+	if(!strcmp(arg, "-M") || !strcmp(arg, "-MM")) {
+		fprintf(stderr, "alefc: %s is not supported; use -MD/-MMD\n", arg);
+		exit(2);
+	}else if(!strcmp(arg, "-MD") || !strcmp(arg, "-MMD")) {
+		d->depmode = arg[2] == 'M' ? 2 : 1;
+	}else if(!strcmp(arg, "-MP")) {
+		d->depP = 1;
+	}else if(!strcmp(arg, "-MG")) {
+		/* missing headers as generated files: cpp default is fine */
+	}else if(!strcmp(arg, "-MF")) {
+		if(++*ip == argc) usage();
+		d->depfile = argv[*ip];
+	}else if(!strcmp(arg, "-MT") || !strcmp(arg, "-MQ")) {
+		if(++*ip == argc) usage();
+		d->deptarget = argv[*ip];
+	}else
+		return 0;
+	return 1;
+}
+
+/* Every other option, and the inputs. */
+static void
+option(Driver *d, int argc, char **argv, int *ip)
+{
+	char *arg = argv[*ip];
+
+	if(!strcmp(arg, "-6")) {
+		d->native = 1; d->ccargs[d->nccargs++] = arg;
+	}else if(!strcmp(arg, "-c")) {
+		d->compileonly = 1;
+	}else if(!strcmp(arg, "-S")) {
+		d->asmonly = 1;
+	}else if(!strcmp(arg, "-o")) {
+		if(++*ip == argc) usage();
+		d->output = argv[*ip];
+	}else if(!strcmp(arg, "-I") || !strcmp(arg, "-D") ||
+	          !strcmp(arg, "-U") || !strcmp(arg, "-d")) {
+		if(*ip + 1 == argc) usage();
+		snprintf(d->joined[d->njoined], MaxPath, "%s%s", arg, argv[*ip + 1]);
+		d->ccargs[d->nccargs++] = d->joined[d->njoined++];
+		++*ip;
+	}else if(!strcmp(arg, "-E")) {
+		d->preprocessonly = 1;
+		d->ccargs[d->nccargs++] = arg;
+	}else if(!strcmp(arg, "-fsyntax-only")) {
+		d->syntaxonly = 1;
+	}else if(!strcmp(arg, "-include") || !strcmp(arg, "-idirafter")) {
+		if(*ip + 1 == argc) usage();
+		d->ccargs[d->nccargs++] = arg;
+		d->ccargs[d->nccargs++] = argv[*ip + 1];
+		++*ip;
+	}else if(!strcmp(arg, "-isystem") || !strcmp(arg, "-iquote")) {
+		if(*ip + 1 == argc) usage();
+		snprintf(d->joined[d->njoined], MaxPath, "-I%s", argv[*ip + 1]);
+		d->ccargs[d->nccargs++] = d->joined[d->njoined++];
+		++*ip;
+	}else if(!strcmp(arg, "-nostdinc")) {
+		setenv("ALEF_NOSTDINC", "1", 1);
+	}else if(startswith(arg, "-Wa,")) {
+		/* options of the assembler, as GCC: `-Wa,-Idir`, `-Wa,-I,dir` */
+		char *o = d->joined[d->njoined++], *c;
+
+		snprintf(o, MaxPath, "%s", arg + 4);
+		for(c = strtok(o, ","); c != NULL && d->nasopts < MaxArgs; c = strtok(NULL, ","))
+			d->asopts[d->nasopts++] = c;
+	}else if(!strcmp(arg, "-x")) {
+		/* the language of the inputs that follow, as GCC: c,
+		 * assembler, assembler-with-cpp; none: by extension */
+		if(++*ip == argc) usage();
+		while(d->nlang < d->ninputs)
+			d->inlang[d->nlang++] = d->curlang;
+		if(!strcmp(argv[*ip], "none"))
+			d->curlang = NULL;
+		else if(!strcmp(argv[*ip], "c") || !strcmp(argv[*ip], "assembler") ||
+		        !strcmp(argv[*ip], "assembler-with-cpp"))
+			d->curlang = argv[*ip];
+		else {
+			fprintf(stderr, "alefc: language %s not recognized\n", argv[*ip]);
 			exit(2);
-		if(!product) {
-			product = findproduct(board.target);
-			if(!product) {
-				fprintf(stderr, "alefc: board '%s' target '%s' unknown\n",
-					boardname, board.target);
-				exit(2);
-			}
-			ts.march = product->target->arch->name;
-			ts.os = product->target->platform->name;
-			ts.mabi = NULL;
 		}
-		if(!script && board.script[0]) {
-			if(!resolvescript(scriptbuf, sizeof scriptbuf, board.script,
-			                  board.path, alefinc)) {
-				fprintf(stderr, "alefc: board '%s': script '%s' not found\n",
-					boardname, board.script);
-				exit(2);
-			}
-			script = scriptbuf;
-		}
+	}else if(!strcmp(arg, "-")) {
+		fprintf(stderr, "alefc: reading the source from stdin is not supported\n");
+		exit(2);
+	}else if((arg[0] == '-' && (arg[1] == 'O' || arg[1] == 'W' ||
+	          arg[1] == 'f' || arg[1] == 'm')) ||
+	          startswith(arg, "-pedantic") ||
+	          !strcmp(arg, "-pipe") || !strcmp(arg, "-pthread") ||
+	          !strcmp(arg, "-save-temps") || !strcmp(arg, "-Bstatic") ||
+	          !strcmp(arg, "-Bdynamic") || !strcmp(arg, "-static-libgcc") ||
+	          !strcmp(arg, "-nodefaultlibs")) {
+		/* host-compiler tuning / annotation: nothing to do here */
+	}else if(arg[0] == '-' && missingdash(arg)) {
+		fprintf(stderr, "alefc: error: unrecognized command-line option '%s'; "
+			"did you mean '-%s'?\n", arg, arg);
+		exit(2);
+	}else if(arg[0] == '-') {
+		d->ccargs[d->nccargs++] = arg;
+	}else {
+		d->inputs[d->ninputs++] = arg;
 	}
+}
+
+/* The whole command line. */
+static void
+readoptions(Driver *d, int argc, char **argv)
+{
+	int i;
+
+	for(i = 1; i < argc; i++) {
+		if(!codeoption(d, argv[i]) && !targetoption(d, argv[i]) &&
+		   !linkoption(d, argc, argv, &i) && !depoption(d, argc, argv, &i))
+			option(d, argc, argv, &i);
+		if(d->ninputs >= MaxArgs || d->nccargs >= MaxArgs - 2) usage();
+		while(d->nlang < d->ninputs)
+			d->inlang[d->nlang++] = d->curlang;
+	}
+	while(d->nlang < d->ninputs)
+		d->inlang[d->nlang++] = d->curlang;
+	if(d->ld.strip) d->stripsyms = 1;
+	if(d->ld.staticlink) d->staticlink = 1;
+	if(d->ld.pie) d->linkpie = d->ld.pie;
+	if(d->linkpie == 2) d->staticlink = 1;	/* -static-pie is a static link */
+	if(d->ld.entry && !d->entrysym) d->entrysym = d->ld.entry;
+	if(d->ld.script && !d->script) d->script = d->ld.script;
+}
+
+/* A board selects the product target and maybe the layout; it adds no
+ * backend. Explicit --target=/--script= on the command line win. */
+static void
+useboard(Driver *d)
+{
+	BoardSpec board;
+
+	if(!loadboard(&board, d->boardname, d->alefinc, d->executable))
+		exit(2);
+	if(!d->product) {
+		d->product = findproduct(board.target);
+		if(!d->product) {
+			fprintf(stderr, "alefc: board '%s' target '%s' unknown\n",
+				d->boardname, board.target);
+			exit(2);
+		}
+		d->ts.march = d->product->target->arch->name;
+		d->ts.os = d->product->target->platform->name;
+		d->ts.mabi = NULL;
+	}
+	if(!d->script && board.script[0]) {
+		if(!resolvescript(d->scriptbuf, sizeof d->scriptbuf, board.script,
+		                  board.path, d->alefinc)) {
+			fprintf(stderr, "alefc: board '%s': script '%s' not found\n",
+				d->boardname, board.script);
+			exit(2);
+		}
+		d->script = d->scriptbuf;
+	}
+}
+
+/* The request becomes a Target, and the cpu is checked. */
+static void
+resolvetarget(Driver *d)
+{
 	/* `-mcpu=r800` alone: the architecture whose .CPU list has it.
 	 * (Ignoring it used to build silently for the host instead.) */
-	if(!ts.march && ts.mcpu && cpuarch(ts.mcpu))
-		ts.march = cpuarch(ts.mcpu);
+	if(!d->ts.march && d->ts.mcpu && cpuarch(d->ts.mcpu))
+		d->ts.march = cpuarch(d->ts.mcpu);
 	/* Bare metal: named product `*-bare`, triple OS `none`/`elf`/`bare`,
 	 * `-mabi=bare`, or `-ffreestanding`. No OS or runtime is assumed by
 	 * the generated code or the link (the freestanding build contract).
 	 * This is the single point where the request becomes a Target
 	 * (Arch + ABI + Platform); everything below consults its descriptor. */
-	if(ts.mabi && !strcmp(ts.mabi, "bare"))		/* -mabi=bare */
-		freestanding = 1;
-	target = target_resolve(ts.march, ts.os, freestanding);
-	if(!target) {
+	if(d->ts.mabi && !strcmp(d->ts.mabi, "bare"))		/* -mabi=bare */
+		d->freestanding = 1;
+	d->target = target_resolve(d->ts.march, d->ts.os, d->freestanding);
+	if(!d->target) {
 		fprintf(stderr, "alefc: no target for architecture '%s' on '%s'\n",
-			ts.march ? ts.march : "x86_64", ts.os ? ts.os : "(default)");
+			d->ts.march ? d->ts.march : "x86_64", d->ts.os ? d->ts.os : "(default)");
 		fprintf(stderr, "available targets:\n");
 		list_targets(stderr);
 		exit(2);
 	}
-	if(dumpmachine) {
+	if(d->dumpmachine) {
 		/* a triple target_resolve() reads back as the same target */
-		printf("%s-unknown-%s\n", target->arch->name, target->platform->name);
-		return 0;
+		printf("%s-unknown-%s\n", d->target->arch->name, d->target->platform->name);
+		exit(0);
 	}
-	freestanding = target->caps.freestanding;
-	hostarch = target->arch == target_resolve(NULL, NULL, 0)->arch;
-	backend = backend_info(target->arch->id);
-	ccargs[nccargs++] = "-t";
-	ccargs[nccargs++] = (char *)target->name;
+	d->freestanding = d->target->caps.freestanding;
+	d->hostarch = d->target->arch == target_resolve(NULL, NULL, 0)->arch;
+	d->backend = backend_info(d->target->arch->id);
+	d->ccargs[d->nccargs++] = "-t";
+	d->ccargs[d->nccargs++] = (char *)d->target->name;
 	/* An architecture with a .CPU list gets the cpu checked and passed
 	 * on; elsewhere -mcpu= stays gcc tuning, accepted and ignored. */
-	if(ts.mcpu && archcpus(target->arch->name) && archcpus(target->arch->name)->ncpus > 0) {
-		if(!findcpu(archcpus(target->arch->name), ts.mcpu)) {
+	if(d->ts.mcpu && archcpus(d->target->arch->name) && archcpus(d->target->arch->name)->ncpus > 0) {
+		if(!findcpu(archcpus(d->target->arch->name), d->ts.mcpu)) {
 			/* each processor is its own architecture: -march=ez80,
 			 * never z80 code labelled ez80 */
-			if(cpuarch(ts.mcpu))
+			if(cpuarch(d->ts.mcpu))
 				fprintf(stderr, "alefc: cpu '%s' is not %s; it is its own "
-					"architecture: -march=%s\n", ts.mcpu,
-					target->arch->name, cpuarch(ts.mcpu));
+					"architecture: -march=%s\n", d->ts.mcpu,
+					d->target->arch->name, cpuarch(d->ts.mcpu));
 			else {
 				fprintf(stderr, "alefc: unknown cpu '%s' for %s; available: ",
-					ts.mcpu, target->arch->name);
-				printcpus(stderr, archcpus(target->arch->name));
+					d->ts.mcpu, d->target->arch->name);
+				printcpus(stderr, archcpus(d->target->arch->name));
 			}
 			exit(2);
 		}
-		snprintf(joined[njoined], MaxPath, "cpu=%s", ts.mcpu);
-		ccargs[nccargs++] = "-f";
-		ccargs[nccargs++] = joined[njoined++];
+		snprintf(d->joined[d->njoined], MaxPath, "cpu=%s", d->ts.mcpu);
+		d->ccargs[d->nccargs++] = "-f";
+		d->ccargs[d->nccargs++] = d->joined[d->njoined++];
 	}else
-		ts.mcpu = NULL;		/* nothing for alef-as/alef-ld either */
+		d->ts.mcpu = NULL;		/* nothing for alef-as/alef-ld either */
+	sprintf(d->marcharg, "-march=%s", d->target->arch->name);
+	if(d->ts.mcpu)
+		sprintf(d->mcpuarg, "-mcpu=%s", d->ts.mcpu);
+	if(d->ts.mabi)
+		sprintf(d->mabiarg, "-mabi=%s", d->ts.mabi);
+}
+
+/* What the target makes of the link asked for: defaults, headers of its
+ * own C library, and what it cannot do. */
+static void
+targetmodes(Driver *d)
+{
 	/*
 	 * A hosted ELF target without a dynamic loader (riscv64-linux: alef-ld
 	 * has no PLT/GOT for it) can only be linked statically. Make that the
 	 * default instead of writing an executable that names the host's
 	 * loader, and refuse what only a dynamic link can produce.
 	 */
-	if(target->caps.hosted && target->caps.elf && !target->caps.dynamic_link && !freestanding) {
-		if(ld.shared || linkpie == 1) {
+	if(d->target->caps.hosted && d->target->caps.elf && !d->target->caps.dynamic_link && !d->freestanding) {
+		if(d->ld.shared || d->linkpie == 1) {
 			fprintf(stderr, "alefc: %s needs dynamic linking, which %s does not support yet; use -static or -static-pie\n",
-				ld.shared ? "-shared" : "-pie", target->name);
+				d->ld.shared ? "-shared" : "-pie", d->target->name);
 			exit(2);
 		}
-		staticlink = 1;
+		d->staticlink = 1;
 	}
 	/*
 	 * A cross product with its own C library (alef/libc): compile against
 	 * that library's headers, never the host's, unless the build already
 	 * chose a header tree (ALEF_SYSINC).
 	 */
-	if(target->sysroot_c && !(getenv("ALEF_SYSINC") && *getenv("ALEF_SYSINC")) &&
-	   targetinclude(joined[njoined], MaxPath - 2, executable, alefinc, target->name)) {
-		memmove(joined[njoined] + 2, joined[njoined], strlen(joined[njoined]) + 1);
-		memcpy(joined[njoined], "-I", 2);
-		ccargs[nccargs++] = joined[njoined++];
+	if(d->target->sysroot_c && !(getenv("ALEF_SYSINC") && *getenv("ALEF_SYSINC")) &&
+	   targetinclude(d->joined[d->njoined], MaxPath - 2, d->executable, d->alefinc, d->target->name)) {
+		memmove(d->joined[d->njoined] + 2, d->joined[d->njoined], strlen(d->joined[d->njoined]) + 1);
+		memcpy(d->joined[d->njoined], "-I", 2);
+		d->ccargs[d->nccargs++] = d->joined[d->njoined++];
 		setenv("ALEF_NOSTDINC", "1", 1);
 	}
 	/* Linking with alef's own libc (-static, hosted): its exit() must run, and
 	 * stdout/stdin/stderr are its own variables, not the host libc's. */
-	if(staticlink && !freestanding)
-		staticlibc = 1;
-	if(staticlibc && !freestanding) {
-		ccargs[nccargs++] = "-f";
-		ccargs[nccargs++] = "staticlibc";
+	if(d->staticlink && !d->freestanding)
+		d->staticlibc = 1;
+	if(d->staticlibc && !d->freestanding) {
+		d->ccargs[d->nccargs++] = "-f";
+		d->ccargs[d->nccargs++] = "staticlibc";
 	}
 	/* No loader and no GOT (z80): position independence has no
 	 * meaning there, so say so instead of ignoring the request. */
-	if(!target->caps.position_independent && (picflag || pieflag || linkpie > 0 || ld.shared)) {
+	if(!d->target->caps.position_independent && (d->picflag || d->pieflag || d->linkpie > 0 || d->ld.shared)) {
 		fprintf(stderr, "alefc: position-independent code (-fPIC/-fPIE/-pie) is not supported for %s\n",
-			target->arch->name);
+			d->target->arch->name);
 		exit(2);
 	}
-	if(freestanding && ld.shared) {
+	if(d->freestanding && d->ld.shared) {
 		fprintf(stderr, "alefc: -shared needs a dynamic loader; not supported with -ffreestanding\n");
 		exit(2);
 	}
-	if(freestanding && linkpie > 0) {
+	if(d->freestanding && d->linkpie > 0) {
 		fprintf(stderr, "alefc: %s needs a dynamic loader; not supported with -ffreestanding\n",
-			linkpie == 2 ? "-static-pie" : "-pie");
+			d->linkpie == 2 ? "-static-pie" : "-pie");
 		exit(2);
 	}
+}
+
+/* The code options as alef-cc takes them. */
+static void
+codeflags(Driver *d)
+{
 	/*
 	 * Hosted amd64 Linux is position-independent by default: -fPIE
 	 * code (-fPIC when the link builds a shared
 	 * object) unless a -f[no-]pic/-f[no-]pie says otherwise, and a PIE
 	 * link unless -no-pie, -static or -shared (see the link step).
 	 */
-	defaultpie = target->caps.default_pie;
-	if(defaultpie && !picexplicit) {
-		if(ld.shared)
-			picflag = 2;
+	d->defaultpie = d->target->caps.default_pie;
+	if(d->defaultpie && !d->picexplicit) {
+		if(d->ld.shared)
+			d->picflag = 2;
 		else
-			pieflag = 2;
+			d->pieflag = 2;
 	}
-	if(pieflag || picflag) {
+	if(d->pieflag || d->picflag) {
 		static char *models[] = { "pic", "PIC", "pie", "PIE" };
 
-		ccargs[nccargs++] = "-f";
-		ccargs[nccargs++] = models[(pieflag ? 2 : 0) + (pieflag ? pieflag : picflag) - 1];
+		d->ccargs[d->nccargs++] = "-f";
+		d->ccargs[d->nccargs++] = models[(d->pieflag ? 2 : 0) + (d->pieflag ? d->pieflag : d->picflag) - 1];
 	}
-	if(sanitize) {
-		snprintf(joined[njoined], MaxPath, "sanitize=%u", sanitize);
-		ccargs[nccargs++] = "-f";
-		ccargs[nccargs++] = joined[njoined++];
-		snprintf(joined[njoined], MaxPath, "sanitize-recover=%u", sanitizerecover & sanitize);
-		ccargs[nccargs++] = "-f";
-		ccargs[nccargs++] = joined[njoined++];
+	if(d->sanitize) {
+		snprintf(d->joined[d->njoined], MaxPath, "sanitize=%u", d->sanitize);
+		d->ccargs[d->nccargs++] = "-f";
+		d->ccargs[d->nccargs++] = d->joined[d->njoined++];
+		snprintf(d->joined[d->njoined], MaxPath, "sanitize-recover=%u", d->sanitizerecover & d->sanitize);
+		d->ccargs[d->nccargs++] = "-f";
+		d->ccargs[d->nccargs++] = d->joined[d->njoined++];
 	}
-	if(nostartfiles) {
-		ccargs[nccargs++] = "-f";
-		ccargs[nccargs++] = "nostartfiles";
+	if(d->nostartfiles) {
+		d->ccargs[d->nccargs++] = "-f";
+		d->ccargs[d->nccargs++] = "nostartfiles";
 	}
-	if(speed) {
-		ccargs[nccargs++] = "-f";
-		ccargs[nccargs++] = "speed";
+	if(d->speed) {
+		d->ccargs[d->nccargs++] = "-f";
+		d->ccargs[d->nccargs++] = "speed";
 	}
-	if(freestanding) {
-		nostdlib = 1;
-		staticlink = 1;
-		if(stack) {
-			snprintf(joined[njoined], MaxPath, "stack=%s", stack);
-			ccargs[nccargs++] = "-f";
-			ccargs[nccargs++] = joined[njoined++];
+	if(d->freestanding) {
+		d->nostdlib = 1;
+		d->staticlink = 1;
+		if(d->stack) {
+			snprintf(d->joined[d->njoined], MaxPath, "stack=%s", d->stack);
+			d->ccargs[d->nccargs++] = "-f";
+			d->ccargs[d->nccargs++] = d->joined[d->njoined++];
 		}
 	}
+}
 
-	if(preprocessonly) {
-		if(output) { ccargs[nccargs++] = "-o"; ccargs[nccargs++] = output; }
-		for(i = 0; i < ninputs; i++) ccargs[nccargs++] = inputs[i];
-		return run(cc, ccargs, nccargs);
-	}
-	if(syntaxonly) {
-		ccargs[nccargs++] = "-d";
-		ccargs[nccargs++] = "q";	/* parse and check, emit nothing */
-	}
+/* alef-cc once, over every input, with the user's own output name. */
+static int
+compileall(Driver *d)
+{
+	int i;
 
-	/* Behave like a compiler driver for user-facing invocations: an output
-	 * without the C suffix is a native object or executable.  The C99 backend
-	 * remains available by naming its intermediate output explicitly; the
-	 * build uses this form for samples and the Alef standard library. */
-	if(!native && (!output || !suffix(output, ".c"))) {
-		native = 1;
-	}
+	if(d->output) { d->ccargs[d->nccargs++] = "-o"; d->ccargs[d->nccargs++] = d->output; }
+	for(i = 0; i < d->ninputs; i++) d->ccargs[d->nccargs++] = d->inputs[i];
+	return run(d->cc, d->ccargs, d->nccargs);
+}
 
-	if(!native) {
-		if(output) { ccargs[nccargs++] = "-o"; ccargs[nccargs++] = output; }
-		for(i = 0; i < ninputs; i++) ccargs[nccargs++] = inputs[i];
-		return run(cc, ccargs, nccargs);
-	}
+static int
+ccarg(const Driver *d, const char *arg)
+{
+	int j;
 
-	/* -S: the native backend's own assembly text (what alef-as would
-	 * assemble), one `.s` per source; nothing is assembled or linked. */
-	if(asmonly && !syntaxonly) {
-		int nsrc = 0, has6 = 0, j;
+	for(j = 0; j < d->nccargs; j++)
+		if(!strcmp(d->ccargs[j], arg))
+			return 1;
+	return 0;
+}
 
-		for(i = 0; i < ninputs; i++) {
-			if(inputs[i][0] == '-' && inputs[i][1] == 'l')
-				continue;
-			if(suffix(inputs[i], ".o") || suffix(inputs[i], ".a") ||
-			   suffix(inputs[i], ".so") || suffix(inputs[i], ".s")) {
-				fprintf(stderr, "alefc: -S takes source inputs only: %s\n", inputs[i]);
-				return 1;
-			}
-			nsrc++;
-		}
-		if(nsrc == 0) {
-			fprintf(stderr, "alefc: no source to compile\n");
+/* -S: the native backend's own assembly text (what alef-as would
+ * assemble), one `.s` per source; nothing is assembled or linked. */
+static int
+printassembly(Driver *d)
+{
+	int nsrc = 0, has6, i, j;
+
+	for(i = 0; i < d->ninputs; i++) {
+		if(d->inputs[i][0] == '-' && d->inputs[i][1] == 'l')
+			continue;
+		if(suffix(d->inputs[i], ".o") || suffix(d->inputs[i], ".a") ||
+		   suffix(d->inputs[i], ".so") || suffix(d->inputs[i], ".s")) {
+			fprintf(stderr, "alefc: -S takes source inputs only: %s\n", d->inputs[i]);
 			return 1;
 		}
-		if(output && nsrc != 1) {
-			fprintf(stderr, "alefc: cannot specify -o with -S and multiple sources\n");
-			return 1;
-		}
-		for(j = 0; j < nccargs; j++)
-			if(!strcmp(ccargs[j], "-6")) has6 = 1;
-		for(i = 0; i < ninputs && !failed; i++) {
-			char *oneargs[MaxArgs], dest[MaxPath];
-			int none = 0;
-
-			if(inputs[i][0] == '-' && inputs[i][1] == 'l')
-				continue;
-			for(j = 0; j < nccargs; j++) oneargs[none++] = ccargs[j];
-			if(!has6)
-				oneargs[none++] = "-6";
-			if(output)
-				snprintf(dest, sizeof dest, "%s", output);
-			else
-				outname(dest, sizeof dest, inputs[i], ".s");
-			oneargs[none++] = "-S";
-			oneargs[none++] = "-o";
-			oneargs[none++] = dest;
-			oneargs[none++] = inputs[i];
-			failed = run(cc, oneargs, none);
-		}
-		return failed;
+		nsrc++;
 	}
+	if(nsrc == 0) {
+		fprintf(stderr, "alefc: no source to compile\n");
+		return 1;
+	}
+	if(d->output && nsrc != 1) {
+		fprintf(stderr, "alefc: cannot specify -o with -S and multiple sources\n");
+		return 1;
+	}
+	has6 = ccarg(d, "-6");
+	for(i = 0; i < d->ninputs && !d->failed; i++) {
+		char *oneargs[MaxArgs], dest[MaxPath];
+		int none = 0;
 
-	for(i = 0; i < ninputs && !failed; i++) {
-		char *oneargs[MaxArgs];
-		char marcharg[MaxPath + 8], mcpuarg[MaxPath + 8], mabiarg[MaxPath + 8];
-		int none = 0, j;
-		if(inputs[i][0] == '-' && inputs[i][1] == 'l') {
-			char found[MaxPath];
-			int shared = 0;
+		if(d->inputs[i][0] == '-' && d->inputs[i][1] == 'l')
+			continue;
+		for(j = 0; j < d->nccargs; j++) oneargs[none++] = d->ccargs[j];
+		if(!has6)
+			oneargs[none++] = "-6";
+		if(d->output)
+			snprintf(dest, sizeof dest, "%s", d->output);
+		else
+			outname(dest, sizeof dest, d->inputs[i], ".s");
+		oneargs[none++] = "-S";
+		oneargs[none++] = "-o";
+		oneargs[none++] = dest;
+		oneargs[none++] = d->inputs[i];
+		d->failed = run(d->cc, oneargs, none);
+	}
+	return d->failed;
+}
 
-			if(compileonly || noop_lib(inputs[i] + 2))
-				continue;
-			if(!findlib(found, sizeof found, inputs[i] + 2, libdirs, nlibdirs,
-			            staticlink, &shared)) {
-				fprintf(stderr, "alefc: cannot find %s\n", inputs[i]);
-				failed = 1;
-				break;
-			}
-			strcpy(joined[njoined], found);
-			if(shared)
-				extralibs[nextralibs++] = joined[njoined++];
-			else
-				linkargs[nlinkargs++] = joined[njoined++];
+/* -l<name>, found in the -L directories. */
+static void
+addlibrary(Driver *d, const char *name)
+{
+	char found[MaxPath];
+	int shared = 0;
+
+	if(d->compileonly || noop_lib(name + 2))
+		return;
+	if(!findlib(found, sizeof found, name + 2, d->libdirs, d->nlibdirs,
+	            d->staticlink, &shared)) {
+		fprintf(stderr, "alefc: cannot find %s\n", name);
+		d->failed = 1;
+		return;
+	}
+	strcpy(d->joined[d->njoined], found);
+	if(shared)
+		d->extralibs[d->nextralibs++] = d->joined[d->njoined++];
+	else
+		d->linkargs[d->nlinkargs++] = d->joined[d->njoined++];
+}
+
+/* The options that tell alef-as and alef-ld the target. */
+static int
+targetargs(Driver *d, char **args, int n)
+{
+	args[n++] = d->marcharg;
+	if(d->ts.mcpu)
+		args[n++] = d->mcpuarg;
+	if(d->ts.mabi)
+		args[n++] = d->mabiarg;
+	return n;
+}
+
+static int
+assemble(Driver *d, char *src, char *obj)
+{
+	char *args[MaxArgs];
+	int n, j;
+
+	n = targetargs(d, args, 0);
+	for(j = 0; j < d->nasopts; j++)
+		args[n++] = d->asopts[j];
+	args[n++] = "-o";
+	args[n++] = obj;
+	args[n++] = src;
+	return run(d->assembler, args, n);
+}
+
+/* `.S` (or -x assembler-with-cpp): assembly through the C preprocessor
+ * first, as GCC does - -I/-D/-U apply and __ASSEMBLER__ is defined. */
+static int
+assemblecpp(Driver *d, char *src, char *obj)
+{
+	char *args[MaxArgs], *text;
+	int n = 0, j, failed;
+
+	text = d->joined[d->njoined++];
+	snprintf(text, MaxPath, "%s.s", obj);
+	for(j = 0; j < d->nccargs; j++) args[n++] = d->ccargs[j];
+	args[n++] = "-D__ASSEMBLER__=1";
+	args[n++] = "-x";
+	args[n++] = "assembler-with-cpp";
+	args[n++] = "-E";
+	args[n++] = "-o";
+	args[n++] = text;
+	args[n++] = src;
+	failed = run(d->cc, args, n);
+	if(!failed)
+		failed = assemble(d, text, obj);
+	remove(text);
+	return failed;
+}
+
+/* -MD/-MMD: the dependency file of the object made from src. */
+static int
+depargs(Driver *d, const char *src, char **args, int n)
+{
+	char objf[MaxPath];
+
+	if(d->compileonly && d->output && strlen(d->output) < sizeof objf)
+		strcpy(objf, d->output);
+	else
+		objname(objf, sizeof objf, src);
+	args[n++] = d->depmode == 2 ? "-MMD" : "-MD";
+	if(d->depP)
+		args[n++] = "-MP";
+	args[n++] = "-MF";
+	if(d->depfile)
+		args[n++] = d->depfile;
+	else{
+		depname(d->joined[d->njoined], MaxPath, objf);
+		args[n++] = d->joined[d->njoined++];
+	}
+	args[n++] = "-MT";
+	if(d->deptarget)
+		args[n++] = d->deptarget;
+	else{
+		strcpy(d->joined[d->njoined], objf);
+		args[n++] = d->joined[d->njoined++];
+	}
+	return n;
+}
+
+/*
+ * Internal compiler boundary: ccargs already carries `-t target` (the
+ * resolved Target), so parsing, data model and native codegen see the same
+ * target the assembler/linker will receive.  A `.o` output selects the
+ * native backend by itself.  A backend that does not write objects itself
+ * (BackendInfo) prints table-assembler text - which needs -6, or alef-cc
+ * would emit C99 text - and the same alef-as used for hand-written sources
+ * assembles it.
+ */
+static int
+compile(Driver *d, char *src, char *obj)
+{
+	char *args[MaxArgs], *text;
+	int n = 0, j, failed;
+
+	for(j = 0; j < d->nccargs; j++) args[n++] = d->ccargs[j];
+	if(d->depmode)
+		n = depargs(d, src, args, n);
+	if(d->backend->direct_object) {
+		args[n++] = "-o";
+		args[n++] = obj;
+		args[n++] = src;
+		return run(d->cc, args, n);
+	}
+	if(!ccarg(d, "-6"))
+		args[n++] = "-6";
+	text = d->joined[d->njoined++];
+	snprintf(text, MaxPath, "%s.s", obj);
+	args[n++] = "-S";
+	args[n++] = "-o";
+	args[n++] = text;
+	args[n++] = src;
+	failed = run(d->cc, args, n);
+	if(!failed)
+		failed = assemble(d, text, obj);
+	remove(text);
+	return failed;
+}
+
+/* Every input becomes an argument of the link: sources their objects. */
+static void
+makeobjects(Driver *d)
+{
+	char *in, *obj;
+	int i, kind;
+
+	for(i = 0; i < d->ninputs && !d->failed; i++) {
+		in = d->inputs[i];
+		if(in[0] == '-' && in[1] == 'l') {
+			addlibrary(d, in);
 			continue;
 		}
-		if(suffix(inputs[i], ".o") || suffix(inputs[i], ".a")) {
-			linkargs[nlinkargs++] = inputs[i];
+		if(suffix(in, ".o") || suffix(in, ".a")) {
+			d->linkargs[d->nlinkargs++] = in;
 			continue;
 		}
 		/*
@@ -2239,476 +2456,443 @@ main(int argc, char **argv)
 		 * `cc` link line accepts (`... main.o /path/to/lpeg.so -o vix`).
 		 * Not compiled; forwarded to alef-ld as an extra `-extralib`.
 		 */
-		if(suffix(inputs[i], ".so")) {
-			if(nextralibs >= MaxArgs) usage();
-			extralibs[nextralibs++] = inputs[i];
+		if(suffix(in, ".so")) {
+			if(d->nextralibs >= MaxArgs) usage();
+			d->extralibs[d->nextralibs++] = in;
 			continue;
 		}
-		snprintf(temporary[ntemporary], MaxPath,
-			"%s.alefc-%lu-%d.o", output ? output : "a.out",
-			(unsigned long)clock(), ntemporary);
-		if(asmkind(inputs[i], inlang[i])) {
-			const char *asmsrc = inputs[i];
-			char *preprocessed = NULL;
-
-			/* `.S` (or -x assembler-with-cpp): assembly through the C preprocessor first, as GCC
-			 * does - -I/-D/-U apply and __ASSEMBLER__ is defined */
-			if(asmkind(inputs[i], inlang[i]) == 2) {
-				char *ppargs[MaxArgs];
-				int npp = 0;
-
-				preprocessed = joined[njoined++];
-				snprintf(preprocessed, MaxPath, "%s.s", temporary[ntemporary]);
-				for(j = 0; j < nccargs; j++) ppargs[npp++] = ccargs[j];
-				ppargs[npp++] = "-D__ASSEMBLER__=1";
-				ppargs[npp++] = "-x";
-				ppargs[npp++] = "assembler-with-cpp";
-				ppargs[npp++] = "-E";
-				ppargs[npp++] = "-o";
-				ppargs[npp++] = preprocessed;
-				ppargs[npp++] = inputs[i];
-				failed = run(cc, ppargs, npp);
-				if(failed) {
-					remove(preprocessed);
-					break;
-				}
-				asmsrc = preprocessed;
-			}
-			/* assembled for the resolved target's architecture */
-			sprintf(marcharg, "-march=%s", target->arch->name);
-			oneargs[none++] = marcharg;
-			if(ts.mcpu) {
-				sprintf(mcpuarg, "-mcpu=%s", ts.mcpu);
-				oneargs[none++] = mcpuarg;
-			}
-			if(ts.mabi) {
-				sprintf(mabiarg, "-mabi=%s", ts.mabi);
-				oneargs[none++] = mabiarg;
-			}
-			for(j = 0; j < nasopts; j++)
-				oneargs[none++] = asopts[j];
-			oneargs[none++] = "-o";
-			oneargs[none++] = temporary[ntemporary];
-			oneargs[none++] = (char *)asmsrc;
-			failed = run(assembler, oneargs, none);
-			if(preprocessed != NULL)
-				remove(preprocessed);
-		}else {
-			for(j = 0; j < nccargs; j++) oneargs[none++] = ccargs[j];
-			if(depmode) {
-				char objf[MaxPath];
-
-				if(compileonly && output && strlen(output) < sizeof objf)
-					strcpy(objf, output);
-				else
-					objname(objf, sizeof objf, inputs[i]);
-				oneargs[none++] = depmode == 2 ? "-MMD" : "-MD";
-				if(depP)
-					oneargs[none++] = "-MP";
-				oneargs[none++] = "-MF";
-				if(depfile)
-					oneargs[none++] = depfile;
-				else{
-					depname(joined[njoined], MaxPath, objf);
-					oneargs[none++] = joined[njoined++];
-				}
-				oneargs[none++] = "-MT";
-				if(deptarget)
-					oneargs[none++] = deptarget;
-				else{
-					strcpy(joined[njoined], objf);
-					oneargs[none++] = joined[njoined++];
-				}
-			}
-			/* Internal compiler boundary: ccargs already carries `-t
-			 * target` (the resolved Target), so parsing, data model and
-			 * native codegen see the same target the assembler/linker
-			 * will receive.  A `.o` output selects the native backend by
-			 * itself; assembly output needs -6, or alef-cc would emit C99
-			 * text for the assembler. */
-			if(!backend->direct_object) {
-				int has6 = 0;
-
-				for(j = 0; j < nccargs; j++)
-					if(!strcmp(ccargs[j], "-6")) has6 = 1;
-				if(!has6)
-					oneargs[none++] = "-6";
-			}
-			/* A backend that does not write objects itself (BackendInfo)
-			 * prints table-assembler text; the driver feeds it through the
-			 * same alef-as used for hand-written sources. */
-			if(!backend->direct_object) {
-				char *asargs[MaxArgs];
-				int nas = 0;
-
-				snprintf(joined[njoined], MaxPath, "%s.s", temporary[ntemporary]);
-				oneargs[none++] = "-S";
-				oneargs[none++] = "-o";
-				oneargs[none++] = joined[njoined];
-				oneargs[none++] = inputs[i];
-				failed = run(cc, oneargs, none);
-				if(!failed) {
-					sprintf(marcharg, "-march=%s", target->arch->name);
-					asargs[nas++] = marcharg;
-					/* the generated code must fit the cpu, too */
-					if(ts.mcpu) {
-						sprintf(mcpuarg, "-mcpu=%s", ts.mcpu);
-						asargs[nas++] = mcpuarg;
-					}
-					for(j = 0; j < nasopts; j++)
-						asargs[nas++] = asopts[j];
-					asargs[nas++] = "-o";
-					asargs[nas++] = temporary[ntemporary];
-					asargs[nas++] = joined[njoined];
-					failed = run(assembler, asargs, nas);
-				}
-				remove(joined[njoined]);
-				njoined++;
-			}else{
-			oneargs[none++] = "-o";
-			oneargs[none++] = temporary[ntemporary];
-			oneargs[none++] = inputs[i];
-			failed = run(cc, oneargs, none);
-			}
-		}
-		tempsrc[ntemporary] = inputs[i];
-		linkargs[nlinkargs++] = temporary[ntemporary++];
+		obj = d->temporary[d->ntemporary];
+		snprintf(obj, MaxPath, "%s.alefc-%lu-%d.o", d->output ? d->output : "a.out",
+			(unsigned long)clock(), d->ntemporary);
+		kind = asmkind(in, d->inlang[i]);
+		d->failed = kind == 2 ? assemblecpp(d, in, obj) :
+			kind ? assemble(d, in, obj) : compile(d, in, obj);
+		d->tempsrc[d->ntemporary++] = in;
+		d->linkargs[d->nlinkargs++] = obj;
 	}
-	if(syntaxonly) {
-		/* checking was all that was asked: nothing to keep or link */
-	}else if(!failed && (compileonly || (output && suffix(output, ".o")))) {
-		if(nlinkargs != ntemporary) {
-			fprintf(stderr, "alefc: object output takes source inputs only\n");
-			failed = 1;
-		}else if(output && ntemporary != 1) {
-			fprintf(stderr, "alefc: cannot specify -o with -c and multiple sources\n");
-			failed = 1;
-		}else if(ntemporary == 0) {
-			fprintf(stderr, "alefc: no source to compile\n");
-			failed = 1;
-		}else{
-			int k;
-			char dest[MaxPath];
+}
 
-			for(k = 0; k < ntemporary && !failed; k++) {
-				if(output)
-					snprintf(dest, sizeof dest, "%s", output);
-				else
-					objname(dest, sizeof dest, tempsrc[k]);
-				if(rename(temporary[k], dest) != 0) {
-					fprintf(stderr, "alefc: cannot write object output %s\n", dest);
-					failed = 1;
-				}else
-					temporary[k][0] = 0;	/* moved: nothing to remove */
-			}
-		}
-	}else if(!failed) {
-		char *ldargs[MaxArgs];
-		char marcharg[MaxPath + 8], mcpuarg[MaxPath + 8], mabiarg[MaxPath + 8];
-		char libcd[MaxPath], crt1path[MaxPath], libcpath[MaxPath], posixpath[MaxPath];
-		int nld = 0;
-		int have_crt = 0, have_libc = 0, have_posix = 0;
+/* -c: the objects are what was asked for. */
+static void
+keepobjects(Driver *d)
+{
+	if(d->nlinkargs != d->ntemporary) {
+		fprintf(stderr, "alefc: object output takes source inputs only\n");
+		d->failed = 1;
+	}else if(d->output && d->ntemporary != 1) {
+		fprintf(stderr, "alefc: cannot specify -o with -c and multiple sources\n");
+		d->failed = 1;
+	}else if(d->ntemporary == 0) {
+		fprintf(stderr, "alefc: no source to compile\n");
+		d->failed = 1;
+	}else{
+		int k;
+		char dest[MaxPath];
 
-		if(ld.shared && staticlink) {
-			fprintf(stderr, "alefc: -shared with -static: a shared object is always dynamic\n");
-			failed = 1;
-		}
-		if(linkpie == 1 && staticlink && !ld.shared) {
-			fprintf(stderr, "alefc: -pie with -static: a static PIE is -static-pie\n");
-			failed = 1;
-		}
-		/* Hosted `-static`: Alef crt + libc (+ libposix) unless the
-		 * user already passed them, or -nostdlib. Entry defaults to
-		 * crt1's `_start` (same contract as test-libc-c). */
-		if(staticlink && !nostdlib && !freestanding &&
-		   !linkarg_has(linkargs, nlinkargs, "libc.a") &&
-		   findlibcd(libcd, sizeof libcd, executable, alefinc, &ts)) {
-			if(strlen(libcd) + 8 < sizeof crt1path) {
-				strcpy(crt1path, libcd);
-				strcat(crt1path, "/crt1.o");
-				have_crt = readable(crt1path);
-			}
-			if(strlen(libcd) + 8 < sizeof libcpath) {
-				strcpy(libcpath, libcd);
-				strcat(libcpath, "/libc.a");
-				have_libc = readable(libcpath);
-			}
-			if(strlen(libcd) + 12 < sizeof posixpath) {
-				strcpy(posixpath, libcd);
-				strcat(posixpath, "/libposix.a");
-				have_posix = readable(posixpath);
-			}
-			if(have_crt && !entrysym)
-				entrysym = "_start";
-		}
-		/* alef-ld's default is already a genuine static link of this
-		 * project's Obj6 .o/.a inputs. The driver historically hid that
-		 * mode by unconditionally requesting the host's dynamic loader and
-		 * libalefrt.so. `-static` exposes the existing linker mode without
-		 * forwarding a meaningless frontend flag. */
-		if(!target->caps.dynamic_link) staticlink = 1;
-		if(!staticlink) {
-			char *slash;
-			int e;
-
-			ldargs[nld++] = "-d";
-			ldargs[nld++] = "-extralib";
-			ldargs[nld++] = runtime;
-			for(e = 0; e < nextralibs; e++) {
-				ldargs[nld++] = "-extralib";
-				ldargs[nld++] = extralibs[e];
-			}
-			/*
-			 * Colon-separated RUNPATH: alefc's own runtime directory
-			 * first, then the directory of every extra `.so` so
-			 * ld.so finds them at load time the same way a host
-			 * linker's DT_RUNPATH from a full-path `.so` input does.
-			 */
-			snprintf(joined[njoined], MaxPath, "%s", runtimedir);
-			for(e = 0; e < nextralibs; e++) {
-				char dir[MaxPath];
-				size_t cur, add;
-
-				strncpy(dir, extralibs[e], sizeof dir - 1);
-				dir[sizeof dir - 1] = 0;
-				slash = strrchr(dir, '/');
-				if(slash)
-					*slash = 0;
-				else
-					strcpy(dir, ".");
-				cur = strlen(joined[njoined]);
-				add = strlen(dir);
-				if(cur + 1 + add + 1 > MaxPath) usage();
-				joined[njoined][cur] = ':';
-				memcpy(joined[njoined] + cur + 1, dir, add + 1);
-			}
-			for(e = 0; e < ld.nrpaths; e++) {
-				size_t cur = strlen(joined[njoined]), add = strlen(ld.rpaths[e]);
-
-				if(cur + 1 + add + 1 > MaxPath) usage();
-				joined[njoined][cur] = ':';
-				memcpy(joined[njoined] + cur + 1, ld.rpaths[e], add + 1);
-			}
-			/* a shared object gets installed elsewhere: only the
-			 * run paths its link line asked for */
-			if(ld.shared) {
-				joined[njoined][0] = 0;
-				for(e = 0; e < ld.nrpaths; e++) {
-					size_t cur = strlen(joined[njoined]), add = strlen(ld.rpaths[e]);
-
-					if(cur + 1 + add + 1 > MaxPath) usage();
-					if(cur > 0)
-						joined[njoined][cur++] = ':';
-					memcpy(joined[njoined] + cur, ld.rpaths[e], add + 1);
-				}
-			}
-			if(joined[njoined][0]) {
-				ldargs[nld++] = "-runpath";
-				ldargs[nld++] = joined[njoined++];
-			}
-		}else if(nextralibs > 0) {
-			/* Dynamic executable with static Alef archives + host
-			 * shared libraries: `-static` selects libc.a/libposix.a
-			 * (and crt1), not ET_EXEC-without-INTERP. Unresolved
-			 * symbols become DT_NEEDED imports via `-d`; Alef
-			 * definitions stay out of .dynsym (no interposition).
-			 * A full-path .so selects the DT_NEEDED provider but must
-			 * not silently bake its build directory into DT_RUNPATH. */
-			int e;
-
-			ldargs[nld++] = "-d";
-			for(e = 0; e < nextralibs; e++) {
-				ldargs[nld++] = "-extralib";
-				ldargs[nld++] = extralibs[e];
-			}
-		}
-		/*
-		 * -march was already
-		 * forwarded to `alef-as` (just above, for a `.s` input) but
-		 * NEVER to `alef-ld` here, even though `alef-ld` has had its
-		 * own real `-march=` (the implementation, picking the ELF `e_machine`
-		 * tag) since the implementation closed. `alefc -march=riscv64 -o out
-		 * prog.s` silently linked a real RISC-V `.o` under alef-ld's
-		 * own DEFAULT machine tag (x86-64) - confirmed the hard way,
-		 * `readelf`/a raw header read on the driver's own output
-		 * showed `e_machine=62` where `243` (EM_RISCV) was expected.
-		 * `-mcpu`/`-mabi` forwarded alongside for the same reason
-		 * `-march` itself is: real plumbing, not a dead end, even
-		 * though `alef-ld` (like `alef-as`) only accepts-and-ignores
-		 * them today (no `.tab` declares a real subtarget/ABI yet).
-		 */
-		if(linkpie == 0 && defaultpie && !staticlink && !ld.shared)
-			linkpie = 1;
-		if(ld.shared){
-			ldargs[nld++] = "-shared";
-			/* the Alef runtime's directory, when the object uses it */
-			ldargs[nld++] = "-needed-runpath";
-			ldargs[nld++] = runtimedir;
-			if(ld.soname){
-				ldargs[nld++] = "-soname";
-				ldargs[nld++] = ld.soname;
-			}
-			if(ld.versionscript){
-				ldargs[nld++] = "-version-script";
-				ldargs[nld++] = ld.versionscript;
-			}
-		}else if(linkpie > 0)
-			ldargs[nld++] = "-pie";
-		if(ld.exportdynamic && !ld.shared && !staticlink)
-			ldargs[nld++] = "-E";
-		sprintf(marcharg, "-march=%s", target->arch->name);
-		ldargs[nld++] = marcharg;
-		if(ts.mcpu) {
-			sprintf(mcpuarg, "-mcpu=%s", ts.mcpu);
-			ldargs[nld++] = mcpuarg;
-		}
-		if(ts.mabi) {
-			sprintf(mabiarg, "-mabi=%s", ts.mabi);
-			ldargs[nld++] = mabiarg;
-		}
-		/* Raw image defaults: z80 (CP/M .COM or bare ROM) and any
-		 * `*-bare` target (capability raw_binary).  Freestanding ELF
-		 * targets (`*-elf`) default to ELF so qemu-user tests keep
-		 * working. */
-		if(format) {
-			snprintf(joined[njoined], MaxPath, "--format=%s", format);
-			ldargs[nld++] = joined[njoined++];
-		}else if(target->caps.raw_binary)
-			ldargs[nld++] = "--format=bin";
-		if(script) {
-			/* "--script=" is 9 chars + script + NUL */
-			if(strlen(script) + 10 > MaxPath) {
-				fprintf(stderr, "alefc: --script= path too long\n");
-				failed = 1;
-			}else{
-				strcpy(joined[njoined], "--script=");
-				strcat(joined[njoined], script);
-				ldargs[nld++] = joined[njoined++];
-			}
-		}else if(org) {
-			snprintf(joined[njoined], MaxPath, "--org=%s", org);
-			ldargs[nld++] = joined[njoined++];
-		}else if(target->org) {
-			/* z80: reset vector when bare; CP/M loads at 0x100 */
-			snprintf(joined[njoined], MaxPath, "--org=%s", target->org);
-			ldargs[nld++] = joined[njoined++];
-		}
-		/*
-		 * Where a 16-bit address space ends the image: CP/M's at the
-		 * top of the TPA (the BDOS; ALEF_CPM_TPA_TOP, the machine's
-		 * own, or a 64K CP/M 2.2's), bare at 64K, unless a memory
-		 * script lays the regions out.
-		 */
-		if(!limit && !script && target->caps.raw_binary &&
-		   target_info(target->abi->data_model)->pointer_size == 2) {
-			if(target->platform->id == TARGET_PLATFORM_CPM)
-				limit = getenv("ALEF_CPM_TPA_TOP") && *getenv("ALEF_CPM_TPA_TOP") ?
-					getenv("ALEF_CPM_TPA_TOP") : "0xe400";
+		for(k = 0; k < d->ntemporary && !d->failed; k++) {
+			if(d->output)
+				snprintf(dest, sizeof dest, "%s", d->output);
 			else
-				limit = "0x10000";
+				objname(dest, sizeof dest, d->tempsrc[k]);
+			if(rename(d->temporary[k], dest) != 0) {
+				fprintf(stderr, "alefc: cannot write object output %s\n", dest);
+				d->failed = 1;
+			}else
+				d->temporary[k][0] = 0;	/* moved: nothing to remove */
 		}
-		if(limit) {
-			snprintf(joined[njoined], MaxPath, "--limit=%s", limit);
-			ldargs[nld++] = joined[njoined++];
-		}
-		for(i = 0; i < ld.ndefsyms; i++) {
-			snprintf(joined[njoined], MaxPath, "--defsym=%s", ld.defsyms[i]);
-			ldargs[nld++] = joined[njoined++];
-		}
-		if(ld.map) {
-			ldargs[nld++] = "-m";
-			ldargs[nld++] = ld.map;
-		}
-		if(entrysym) {
-			ldargs[nld++] = "-e";
-			ldargs[nld++] = entrysym;
-		}
-		if(stripsyms)
-			ldargs[nld++] = "-s";
-		/* -g on a raw image: beside it the ELF a debugger reads, the
-		 * output's name with .elf for its extension (x.elf: x.debug.elf) */
-		if(debuglink && (format ? !strcmp(format, "bin") : target->caps.raw_binary)) {
-			const char *o = output ? output : "a.out";
-			const char *dot = strrchr(o, '.'), *slash = strrchr(o, '/');
-			int stem = dot != NULL && (slash == NULL || dot > slash) && dot > o ? (int)(dot - o) : (int)strlen(o);
-
-			snprintf(joined[njoined], MaxPath, "--debug=%.*s%s", stem, o,
-				dot != NULL && !strcmp(o + stem, ".elf") ? ".debug.elf" : ".elf");
-			ldargs[nld++] = joined[njoined++];
-		}
-		ldargs[nld++] = "-o";
-		ldargs[nld++] = output ? output : "a.out";
-		for(i = 0; i < nlinkargs; i++) ldargs[nld++] = linkargs[i];
-		/* -fsanitize=: the __ubsan_handle_* runtime, built next to
-		 * libalefrt.so.  Without a C library (-nostdlib, freestanding)
-		 * the program defines the handlers itself. */
-		if(sanitize && !nostdlib && !freestanding) {
-			toolpath(ubsanlib, sizeof ubsanlib, executable, "libalefubsan6.a");
-			if(getenv("ALEF_UBSANLIB")) snprintf(ubsanlib, sizeof ubsanlib, "%s", getenv("ALEF_UBSANLIB"));
-			if(access(ubsanlib, R_OK) != 0) {
-				fprintf(stderr, "alefc: -fsanitize: runtime %s not found\n", ubsanlib);
-				failed = 1;
-			}
-			ldargs[nld++] = ubsanlib;
-		}
-		/* Alef stdlib (nrand/abs/hypot, ...): native obj6 archive built
-		 * next to libalefrt.so. Optional - missing is fine for programs
-		 * that do not call into it (same as the C99 sample path always
-		 * linking libalefstd.a). On -static, also pull libalefrt6.a
-		 * (concurrency + Plan9-port layer built against alef/libc).
-		 * Both are built for the default target's architecture, so
-		 * another one (z80-cpm) must not get them. */
-		if(!nostdlib && !freestanding && hostarch && access(libstd, R_OK) == 0)
-			ldargs[nld++] = libstd;
-		if(staticlink && !nostdlib && !freestanding && hostarch &&
-		   access(runtimestatic, R_OK) == 0)
-			ldargs[nld++] = runtimestatic;
-		if(have_crt)
-			ldargs[nld++] = crt1path;
-		if(have_libc)
-			ldargs[nld++] = libcpath;
-		if(have_posix)
-			ldargs[nld++] = posixpath;
-		if(target->sysroot_support || target->sysroot_alef || target->sysroot_c) {
-			const char *names[4];
-			char *libpath[4];
-			const char *systarget;
-			int j, have, nl;
-
-			/*
-			 * Sysroot by target: bare never pulls libcpm from the
-			 * cpm tree; hosted z80 uses the cpm sysroot. The
-			 * concurrency runtime first: it calls into the other two.
-			 */
-			systarget = target->name;
-			names[0] = target->sysroot_alef;
-			names[1] = target->sysroot_libc;
-			names[2] = target->sysroot_c;
-			names[3] = target->sysroot_support;
-			libpath[0] = joined[njoined];
-			libpath[1] = joined[njoined + 1];
-			libpath[2] = joined[njoined + 2];
-			libpath[3] = joined[njoined + 3];
-			for(nl = 0; nl < 4; nl++) {
-				if(names[nl] == NULL || (nl <= 2 && nostdlib))
-					continue;
-				have = 0;
-				for(j = 0; j < ninputs; j++)
-					if(strstr(inputs[j], names[nl])) have = 1;
-				if(have) continue;
-				if(!targetlib(libpath[nl], MaxPath, executable, alefinc,
-				              systarget, names[nl])) {
-					fprintf(stderr, "alefc: %s runtime %s not found (target %s)\n",
-						target->arch->name, names[nl], systarget);
-					failed = 1;
-					break;
-				}
-				ldargs[nld++] = libpath[nl];
-			}
-		}
-		if(!failed)
-			failed = run(linker, ldargs, nld);
 	}
-	for(i = 0; i < ntemporary; i++) remove(temporary[i]);
-	return failed;
+}
+
+/* Hosted `-static`: Alef crt + libc (+ libposix) unless the user already
+ * passed them, or -nostdlib. Entry defaults to crt1's `_start` (same
+ * contract as test-libc-c). */
+static void
+findstaticlibc(Driver *d)
+{
+	char libcd[MaxPath];
+
+	if(d->staticlink && !d->nostdlib && !d->freestanding &&
+	   !linkarg_has(d->linkargs, d->nlinkargs, "libc.a") &&
+	   findlibcd(libcd, sizeof libcd, d->executable, d->alefinc, &d->ts)) {
+		if(strlen(libcd) + 8 < sizeof d->crt1path) {
+			strcpy(d->crt1path, libcd);
+			strcat(d->crt1path, "/crt1.o");
+			d->have_crt = readable(d->crt1path);
+		}
+		if(strlen(libcd) + 8 < sizeof d->libcpath) {
+			strcpy(d->libcpath, libcd);
+			strcat(d->libcpath, "/libc.a");
+			d->have_libc = readable(d->libcpath);
+		}
+		if(strlen(libcd) + 12 < sizeof d->posixpath) {
+			strcpy(d->posixpath, libcd);
+			strcat(d->posixpath, "/libposix.a");
+			d->have_posix = readable(d->posixpath);
+		}
+		if(d->have_crt && !d->entrysym)
+			d->entrysym = "_start";
+	}
+}
+
+/* dir on the end of the colon-separated list. */
+static void
+addpath(char *list, const char *dir)
+{
+	size_t cur = strlen(list), add = strlen(dir);
+
+	if(cur + 1 + add + 1 > MaxPath) usage();
+	if(cur > 0)
+		list[cur++] = ':';
+	memcpy(list + cur, dir, add + 1);
+}
+
+/*
+ * RUNPATH: alefc's own runtime directory first, then the directory of
+ * every extra `.so` so ld.so finds them at load time the same way a host
+ * linker's DT_RUNPATH from a full-path `.so` input does.  A shared object
+ * gets installed elsewhere: only the run paths its link line asked for.
+ */
+static void
+runpath(Driver *d)
+{
+	char dir[MaxPath], *list, *slash;
+	int e;
+
+	list = d->joined[d->njoined];
+	list[0] = 0;
+	if(!d->ld.shared) {
+		addpath(list, d->runtimedir);
+		for(e = 0; e < d->nextralibs; e++) {
+			snprintf(dir, sizeof dir, "%s", d->extralibs[e]);
+			slash = strrchr(dir, '/');
+			if(slash)
+				*slash = 0;
+			else
+				strcpy(dir, ".");
+			addpath(list, dir);
+		}
+	}
+	for(e = 0; e < d->ld.nrpaths; e++)
+		addpath(list, d->ld.rpaths[e]);
+	if(list[0]) {
+		d->ldargs[d->nld++] = "-runpath";
+		d->ldargs[d->nld++] = d->joined[d->njoined++];
+	}
+}
+
+/* How the output is linked: static, dynamic, PIE, a shared object. */
+static void
+linkmode(Driver *d)
+{
+	/* alef-ld's default is already a genuine static link of this
+	 * project's Obj6 .o/.a inputs. The driver historically hid that
+	 * mode by unconditionally requesting the host's dynamic loader and
+	 * libalefrt.so. `-static` exposes the existing linker mode without
+	 * forwarding a meaningless frontend flag. */
+	if(!d->target->caps.dynamic_link) d->staticlink = 1;
+	if(!d->staticlink) {
+		int e;
+
+		d->ldargs[d->nld++] = "-d";
+		d->ldargs[d->nld++] = "-extralib";
+		d->ldargs[d->nld++] = d->runtime;
+		for(e = 0; e < d->nextralibs; e++) {
+			d->ldargs[d->nld++] = "-extralib";
+			d->ldargs[d->nld++] = d->extralibs[e];
+		}
+		runpath(d);
+	}else if(d->nextralibs > 0) {
+		/* Dynamic executable with static Alef archives + host
+		 * shared libraries: `-static` selects libc.a/libposix.a
+		 * (and crt1), not ET_EXEC-without-INTERP. Unresolved
+		 * symbols become DT_NEEDED imports via `-d`; Alef
+		 * definitions stay out of .dynsym (no interposition).
+		 * A full-path .so selects the DT_NEEDED provider but must
+		 * not silently bake its build directory into DT_RUNPATH. */
+		int e;
+
+		d->ldargs[d->nld++] = "-d";
+		for(e = 0; e < d->nextralibs; e++) {
+			d->ldargs[d->nld++] = "-extralib";
+			d->ldargs[d->nld++] = d->extralibs[e];
+		}
+	}
+	if(d->linkpie == 0 && d->defaultpie && !d->staticlink && !d->ld.shared)
+		d->linkpie = 1;
+	if(d->ld.shared){
+		d->ldargs[d->nld++] = "-shared";
+		/* the Alef runtime's directory, when the object uses it */
+		d->ldargs[d->nld++] = "-needed-runpath";
+		d->ldargs[d->nld++] = d->runtimedir;
+		if(d->ld.soname){
+			d->ldargs[d->nld++] = "-soname";
+			d->ldargs[d->nld++] = d->ld.soname;
+		}
+		if(d->ld.versionscript){
+			d->ldargs[d->nld++] = "-version-script";
+			d->ldargs[d->nld++] = d->ld.versionscript;
+		}
+	}else if(d->linkpie > 0)
+		d->ldargs[d->nld++] = "-pie";
+	if(d->ld.exportdynamic && !d->ld.shared && !d->staticlink)
+		d->ldargs[d->nld++] = "-E";
+	d->nld = targetargs(d, d->ldargs, d->nld);
+}
+
+/* The image: its format, where it goes and where it must end. */
+static void
+imageargs(Driver *d)
+{
+	/* Raw image defaults: z80 (CP/M .COM or bare ROM) and any
+	 * `*-bare` target (capability raw_binary).  Freestanding ELF
+	 * targets (`*-elf`) default to ELF so qemu-user tests keep
+	 * working. */
+	if(d->format) {
+		snprintf(d->joined[d->njoined], MaxPath, "--format=%s", d->format);
+		d->ldargs[d->nld++] = d->joined[d->njoined++];
+	}else if(d->target->caps.raw_binary)
+		d->ldargs[d->nld++] = "--format=bin";
+	if(d->script) {
+		/* "--script=" is 9 chars + script + NUL */
+		if(strlen(d->script) + 10 > MaxPath) {
+			fprintf(stderr, "alefc: --script= path too long\n");
+			d->failed = 1;
+		}else{
+			strcpy(d->joined[d->njoined], "--script=");
+			strcat(d->joined[d->njoined], d->script);
+			d->ldargs[d->nld++] = d->joined[d->njoined++];
+		}
+	}else if(d->org) {
+		snprintf(d->joined[d->njoined], MaxPath, "--org=%s", d->org);
+		d->ldargs[d->nld++] = d->joined[d->njoined++];
+	}else if(d->target->org) {
+		/* z80: reset vector when bare; CP/M loads at 0x100 */
+		snprintf(d->joined[d->njoined], MaxPath, "--org=%s", d->target->org);
+		d->ldargs[d->nld++] = d->joined[d->njoined++];
+	}
+	/*
+	 * Where a 16-bit address space ends the image: CP/M's at the
+	 * top of the TPA (the BDOS; ALEF_CPM_TPA_TOP, the machine's
+	 * own, or a 64K CP/M 2.2's), bare at 64K, unless a memory
+	 * script lays the regions out.
+	 */
+	if(!d->limit && !d->script && d->target->caps.raw_binary &&
+	   target_info(d->target->abi->data_model)->pointer_size == 2) {
+		if(d->target->platform->id == TARGET_PLATFORM_CPM)
+			d->limit = getenv("ALEF_CPM_TPA_TOP") && *getenv("ALEF_CPM_TPA_TOP") ?
+				getenv("ALEF_CPM_TPA_TOP") : "0xe400";
+		else
+			d->limit = "0x10000";
+	}
+	if(d->limit) {
+		snprintf(d->joined[d->njoined], MaxPath, "--limit=%s", d->limit);
+		d->ldargs[d->nld++] = d->joined[d->njoined++];
+	}
+}
+
+/* Symbols, map and debugging of the link. */
+static void
+symbolargs(Driver *d)
+{
+	int i;
+
+	for(i = 0; i < d->ld.ndefsyms; i++) {
+		snprintf(d->joined[d->njoined], MaxPath, "--defsym=%s", d->ld.defsyms[i]);
+		d->ldargs[d->nld++] = d->joined[d->njoined++];
+	}
+	if(d->ld.map) {
+		d->ldargs[d->nld++] = "-m";
+		d->ldargs[d->nld++] = d->ld.map;
+	}
+	if(d->entrysym) {
+		d->ldargs[d->nld++] = "-e";
+		d->ldargs[d->nld++] = d->entrysym;
+	}
+	if(d->stripsyms)
+		d->ldargs[d->nld++] = "-s";
+	/* -g on a raw image: beside it the ELF a debugger reads, the
+	 * output's name with .elf for its extension (x.elf: x.debug.elf) */
+	if(d->debuglink && (d->format ? !strcmp(d->format, "bin") : d->target->caps.raw_binary)) {
+		const char *o = d->output ? d->output : "a.out";
+		const char *dot = strrchr(o, '.'), *slash = strrchr(o, '/');
+		int stem = dot != NULL && (slash == NULL || dot > slash) && dot > o ? (int)(dot - o) : (int)strlen(o);
+
+		snprintf(d->joined[d->njoined], MaxPath, "--debug=%.*s%s", stem, o,
+			dot != NULL && !strcmp(o + stem, ".elf") ? ".debug.elf" : ".elf");
+		d->ldargs[d->nld++] = d->joined[d->njoined++];
+	}
+}
+
+/* The target's own libraries (its sysroot), after everything else. */
+static void
+sysrootlibs(Driver *d)
+{
+	const char *names[4];
+	char *libpath[4];
+	const char *systarget;
+	int j, have, nl;
+
+	/*
+	 * Sysroot by target: bare never pulls libcpm from the
+	 * cpm tree; hosted z80 uses the cpm sysroot. The
+	 * concurrency runtime first: it calls into the other two.
+	 */
+	systarget = d->target->name;
+	names[0] = d->target->sysroot_alef;
+	names[1] = d->target->sysroot_libc;
+	names[2] = d->target->sysroot_c;
+	names[3] = d->target->sysroot_support;
+	libpath[0] = d->joined[d->njoined];
+	libpath[1] = d->joined[d->njoined + 1];
+	libpath[2] = d->joined[d->njoined + 2];
+	libpath[3] = d->joined[d->njoined + 3];
+	for(nl = 0; nl < 4; nl++) {
+		if(names[nl] == NULL || (nl <= 2 && d->nostdlib))
+			continue;
+		have = 0;
+		for(j = 0; j < d->ninputs; j++)
+			if(strstr(d->inputs[j], names[nl])) have = 1;
+		if(have) continue;
+		if(!targetlib(libpath[nl], MaxPath, d->executable, d->alefinc,
+		              systarget, names[nl])) {
+			fprintf(stderr, "alefc: %s runtime %s not found (target %s)\n",
+				d->target->arch->name, names[nl], systarget);
+			d->failed = 1;
+			break;
+		}
+		d->ldargs[d->nld++] = libpath[nl];
+	}
+}
+
+/* The runtimes and standard libraries this link needs. */
+static void
+linklibs(Driver *d)
+{
+	/* -fsanitize=: the __ubsan_handle_* runtime, built next to
+	 * libalefrt.so.  Without a C library (-nostdlib, freestanding)
+	 * the program defines the handlers itself. */
+	if(d->sanitize && !d->nostdlib && !d->freestanding) {
+		toolpath(d->ubsanlib, sizeof d->ubsanlib, d->executable, "libalefubsan6.a");
+		if(getenv("ALEF_UBSANLIB")) snprintf(d->ubsanlib, sizeof d->ubsanlib, "%s", getenv("ALEF_UBSANLIB"));
+		if(access(d->ubsanlib, R_OK) != 0) {
+			fprintf(stderr, "alefc: -fsanitize: runtime %s not found\n", d->ubsanlib);
+			d->failed = 1;
+		}
+		d->ldargs[d->nld++] = d->ubsanlib;
+	}
+	/* Alef stdlib (nrand/abs/hypot, ...): native obj6 archive built
+	 * next to libalefrt.so. Optional - missing is fine for programs
+	 * that do not call into it (same as the C99 sample path always
+	 * linking libalefstd.a). On -static, also pull libalefrt6.a
+	 * (concurrency + Plan9-port layer built against alef/libc).
+	 * Both are built for the default target's architecture, so
+	 * another one (z80-cpm) must not get them. */
+	if(!d->nostdlib && !d->freestanding && d->hostarch && access(d->libstd, R_OK) == 0)
+		d->ldargs[d->nld++] = d->libstd;
+	if(d->staticlink && !d->nostdlib && !d->freestanding && d->hostarch &&
+	   access(d->runtimestatic, R_OK) == 0)
+		d->ldargs[d->nld++] = d->runtimestatic;
+	if(d->have_crt)
+		d->ldargs[d->nld++] = d->crt1path;
+	if(d->have_libc)
+		d->ldargs[d->nld++] = d->libcpath;
+	if(d->have_posix)
+		d->ldargs[d->nld++] = d->posixpath;
+	if(d->target->sysroot_support || d->target->sysroot_alef || d->target->sysroot_c)
+		sysrootlibs(d);
+}
+
+static void
+linkoutput(Driver *d)
+{
+	int i;
+
+	if(d->ld.shared && d->staticlink) {
+		fprintf(stderr, "alefc: -shared with -static: a shared object is always dynamic\n");
+		d->failed = 1;
+	}
+	if(d->linkpie == 1 && d->staticlink && !d->ld.shared) {
+		fprintf(stderr, "alefc: -pie with -static: a static PIE is -static-pie\n");
+		d->failed = 1;
+	}
+	findstaticlibc(d);
+	linkmode(d);
+	imageargs(d);
+	symbolargs(d);
+	d->ldargs[d->nld++] = "-o";
+	d->ldargs[d->nld++] = d->output ? d->output : "a.out";
+	for(i = 0; i < d->nlinkargs; i++) d->ldargs[d->nld++] = d->linkargs[i];
+	linklibs(d);
+	if(!d->failed)
+		d->failed = run(d->linker, d->ldargs, d->nld);
+}
+
+int
+main(int argc, char **argv)
+{
+	static Driver driver;	/* too large for a small stack (valgrind's) */
+	Driver *d = &driver;
+	int i, rc;
+
+	d->ts.march = getenv("ALEF_ARCH");
+	d->sanitizerecover = SanitizeUndefined;
+	argv = expandflags(&argc, argv);
+	selfpath(d->executable, sizeof d->executable, argv[0]);
+	if(strlen(ALEF_INCLUDEDIR) + 1 > sizeof d->alefinc) usage();
+	strcpy(d->alefinc, ALEF_INCLUDEDIR);
+	if(getenv("ALEFINC") && *getenv("ALEFINC")){
+		if(strlen(getenv("ALEFINC")) + 1 > sizeof d->alefinc) usage();
+		strcpy(d->alefinc, getenv("ALEFINC"));
+	}
+	load_manifest(d->executable, d->alefinc);
+	if(answer(d, argc, argv, &rc))
+		return rc;
+
+	d->joined = malloc(MaxArgs * sizeof *d->joined);
+	d->temporary = malloc(MaxArgs * sizeof *d->temporary);
+	for(i = 0; i < MaxArgs; i++) {
+		d->joined[i] = malloc(MaxPath);
+		d->temporary[i] = malloc(MaxPath);
+	}
+	findtools(d, argv[0]);
+	readoptions(d, argc, argv);
+	if(d->ninputs == 0 && !d->dumpmachine) {
+		fprintf(stderr, "alefc: fatal error: no input files\n"
+			"compilation terminated.\n");
+		exit(1);
+	}
+	if(d->boardname)
+		useboard(d);
+	resolvetarget(d);
+	targetmodes(d);
+	codeflags(d);
+
+	if(d->preprocessonly)
+		return compileall(d);
+	if(d->syntaxonly) {
+		d->ccargs[d->nccargs++] = "-d";
+		d->ccargs[d->nccargs++] = "q";	/* parse and check, emit nothing */
+	}
+	/* Behave like a compiler driver for user-facing invocations: an output
+	 * without the C suffix is a native object or executable.  The C99 backend
+	 * remains available by naming its intermediate output explicitly; the
+	 * build uses this form for samples and the Alef standard library. */
+	if(!d->native && (!d->output || !suffix(d->output, ".c"))) {
+		d->native = 1;
+	}
+
+	if(!d->native)
+		return compileall(d);
+	if(d->asmonly && !d->syntaxonly)
+		return printassembly(d);
+
+	makeobjects(d);
+	if(d->syntaxonly) {
+		/* checking was all that was asked: nothing to keep or link */
+	}else if(!d->failed && (d->compileonly || (d->output && suffix(d->output, ".o"))))
+		keepobjects(d);
+	else if(!d->failed)
+		linkoutput(d);
+	for(i = 0; i < d->ntemporary; i++) remove(d->temporary[i]);
+	return d->failed;
 }

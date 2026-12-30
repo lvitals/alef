@@ -46,8 +46,9 @@ Long-running checks are separate targets, never part of `make test`:
 | `tests/syntax/` | every grammar production | compiles and runs |
 | `tests/native/` | native back-end programs | `tests/native/expected/<name>.exit` (exit status) |
 | `tests/c99/` | C language features | the program exits with status 0 |
-| `tests/c99-diag/`, `tests/native-diag/` | invalid programs | the compiler must reject them (and not crash) |
+| `tests/c99-diag/`, `tests/native-diag/`, `tests/cback-diag/` | invalid programs | the compiler must reject them (and not crash) |
 | `tests/asm/`, `tests/objmode/`, `tests/link/` | assembler, objects, linker | per test |
+| `tests/tab2c/` | tables with one mistake each (`bad/`), correct tables (`good/`) | the diagnostic on the first line; accepted |
 | `tests/bare/`, `tests/cpus/`, `tests/z80c/` | freestanding and Z80-family programs | exit status / console output in the emulator |
 | `tests/conc/`, `tests/stress/` | concurrency | output, and no race under TSan |
 | `tests/alef-libc/`, `tests/libm/`, `tests/posix/`, `tests/libc-c/` | the C library | reference values / exit status |

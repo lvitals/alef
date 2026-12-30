@@ -1,0 +1,10 @@
+; expect: 9: error: class 'other' is not declared
+.ARCH t
+.INCLUDE ../base.tab
+.CLASS more=0x2
+.CLASS more
+.INSTR nop = 00
+; a block of a class nobody declared
+
+.CLASS other
+.INSTR ret = C9
